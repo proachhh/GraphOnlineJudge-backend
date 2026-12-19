@@ -7,7 +7,7 @@ from utils.api import UsernameSerializer, serializers
 from utils.constants import Difficulty
 from utils.serializers import LanguageNameMultiChoiceField, SPJLanguageNameChoiceField, LanguageNameChoiceField
 
-from .models import Problem, ProblemRuleType, ProblemTag, ProblemIOMode
+from .models import Problem, ProblemRuleType, ProblemType, ProblemTag, ProblemIOMode
 from .utils import parse_problem_template
 
 
@@ -59,6 +59,7 @@ class CreateOrEditProblemSerializer(serializers.Serializer):
     languages = LanguageNameMultiChoiceField()
     template = serializers.DictField(child=serializers.CharField(min_length=1))
     rule_type = serializers.ChoiceField(choices=[ProblemRuleType.ACM, ProblemRuleType.OI])
+    problem_type = serializers.ChoiceField(choices=ProblemType.choices(), default=ProblemType.TRADITIONAL)
     io_mode = ProblemIOModeSerializer()
     spj = serializers.BooleanField()
     spj_language = SPJLanguageNameChoiceField(allow_blank=True, allow_null=True)
@@ -107,8 +108,18 @@ class BaseProblemSerializer(serializers.ModelSerializer):
     def get_public_template(self, obj):
         ret = {}
         for lang, code in obj.template.items():
-            ret[lang] = parse_problem_template(code)["template"]
+            if obj.problem_type == ProblemType.FILL_BLANK:
+                # 编程填空题把带空位的完整模板下发，前端在空位处渲染输入框
+                ret[lang] = code
+            else:
+                ret[lang] = parse_problem_template(code)["template"]
         return ret
+
+    def get_template_parts(self, obj):
+        # 函数题的前置/后置代码（学生只读）
+        if obj.problem_type != ProblemType.FUNCTION:
+            return {}
+        return {lang: parse_problem_template(code) for lang, code in obj.template.items()}
 
 
 class ProblemAdminSerializer(BaseProblemSerializer):
@@ -119,6 +130,7 @@ class ProblemAdminSerializer(BaseProblemSerializer):
 
 class ProblemSerializer(BaseProblemSerializer):
     template = serializers.SerializerMethodField("get_public_template")
+    template_parts = serializers.SerializerMethodField("get_template_parts")
 
     class Meta:
         model = Problem
@@ -128,6 +140,7 @@ class ProblemSerializer(BaseProblemSerializer):
 
 class ProblemSafeSerializer(BaseProblemSerializer):
     template = serializers.SerializerMethodField("get_public_template")
+    template_parts = serializers.SerializerMethodField("get_template_parts")
 
     class Meta:
         model = Problem

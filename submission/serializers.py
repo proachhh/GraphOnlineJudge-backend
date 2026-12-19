@@ -1,12 +1,15 @@
 from .models import Submission, CodeRun
 from utils.api import serializers
 from utils.serializers import LanguageNameChoiceField
+from problem.utils import MAX_BLANK_LENGTH, MAX_BLANK_COUNT
 
 
 class CreateSubmissionSerializer(serializers.Serializer):
     problem_id = serializers.IntegerField()
     language = LanguageNameChoiceField()
-    code = serializers.CharField(max_length=1024 * 1024)
+    # 编程填空题不提交 code，改为提交每个空位的内容，由服务端拼入模板
+    code = serializers.CharField(max_length=1024 * 1024, required=False, allow_blank=True)
+    blanks = serializers.ListField(child=serializers.CharField(), required=False, max_length=MAX_BLANK_COUNT)
     contest_id = serializers.IntegerField(required=False)
     captcha = serializers.CharField(required=False)
 

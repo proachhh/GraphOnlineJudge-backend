@@ -17,7 +17,7 @@ from account.models import User
 from conf.models import JudgeServer
 from contest.models import ContestRuleType, ACMContestRank, OIContestRank, ContestStatus
 from options.options import SysOptions
-from problem.models import Problem, ProblemRuleType
+from problem.models import Problem, ProblemRuleType, ProblemType
 from problem.utils import parse_problem_template
 from submission.models import JudgeStatus, Submission
 from utils.cache import cache
@@ -140,7 +140,10 @@ class JudgeDispatcher(DispatcherBase):
                     spj_config = lang["spj"]
                     break
 
-        if language in self.problem.template:
+        if self.problem.problem_type == ProblemType.FILL_BLANK:
+            # 编程填空题入库前已在服务端完成拼接，不再套用模板
+            code = self.submission.code
+        elif language in self.problem.template:
             template = parse_problem_template(self.problem.template[language])
             code = f"{template['prepend']}\n{self.submission.code}\n{template['append']}"
         else:
@@ -170,6 +173,7 @@ class JudgeDispatcher(DispatcherBase):
 
         if not resp:
             Submission.objects.filter(id=self.submission.id).update(result=JudgeStatus.SYSTEM_ERROR)
+            self.sync_exercise_answers()
             return
 
         if resp["err"]:
@@ -206,8 +210,14 @@ class JudgeDispatcher(DispatcherBase):
             else:
                 self.update_problem_status()
 
+        self.sync_exercise_answers()
         # 至此判题结束，尝试处理任务队列中剩余的任务
         process_pending_task()
+
+    def sync_exercise_answers(self):
+        """题集里的代码题作答在等待这次判题结果，判题结束后回写。"""
+        from exercise.judge_sync import sync_exercise_answers
+        sync_exercise_answers(self.submission.id)
 
     def update_problem_status_rejudge(self):
         result = str(self.submission.result)

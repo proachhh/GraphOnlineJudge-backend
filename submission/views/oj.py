@@ -7,7 +7,8 @@ from contest.models import ContestStatus, ContestRuleType
 from judge.tasks import judge_task
 from options.options import SysOptions
 # from judge.dispatcher import JudgeDispatcher
-from problem.models import Problem, ProblemRuleType
+from problem.models import Problem, ProblemRuleType, ProblemType
+from problem.utils import build_fill_blank_submission
 from utils.api import APIView, validate_serializer
 from utils.cache import cache
 from utils.captcha import Captcha
@@ -74,10 +75,19 @@ class SubmissionAPI(APIView):
             return self.error("Problem not exist")
         if data["language"] not in problem.languages:
             return self.error(f"{data['language']} is not allowed in the problem")
+        if problem.problem_type == ProblemType.FILL_BLANK:
+            # 编程填空题只接收空位内容，完整代码由服务端校验后拼出
+            code, error = build_fill_blank_submission(problem, data["language"], data.get("blanks"))
+            if error:
+                return self.error(error)
+        else:
+            code = data.get("code")
+            if not code:
+                return self.error("Code can not be empty")
         submission = Submission.objects.create(user_id=request.user.id,
                                                username=request.user.username,
                                                language=data["language"],
-                                               code=data["code"],
+                                               code=code,
                                                problem_id=problem.id,
                                                ip=request.session["ip"],
                                                contest_id=data.get("contest_id"))

@@ -19,6 +19,15 @@ class ProblemRuleType(Choices):
     OI = "OI"
 
 
+class ProblemType(Choices):
+    # 传统编程题：学生提交完整程序
+    TRADITIONAL = "traditional"
+    # 函数题：学生只在模板的可编辑区作答，前后由模板的固定代码包裹
+    FUNCTION = "function"
+    # 编程填空题：学生只提交空位内容，服务端拼入模板后交判题机
+    FILL_BLANK = "fill_blank"
+
+
 class ProblemDifficulty(object):
     High = "High"
     Mid = "Mid"
@@ -70,6 +79,7 @@ class Problem(models.Model):
     spj_version = models.TextField(null=True)
     spj_compile_ok = models.BooleanField(default=False)
     rule_type = models.TextField()
+    problem_type = models.TextField(default=ProblemType.TRADITIONAL)
     visible = models.BooleanField(default=True)
     difficulty = models.TextField()
     tags = models.ManyToManyField(ProblemTag)

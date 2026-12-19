@@ -12,10 +12,16 @@ from django.views.decorators.csrf import csrf_exempt
 
 from aiChat.utils import ask_ai_stream
 from account.models import User
+from options.options import SysOptions
+from problem.models import Problem
+from problem.serializers import ProblemSerializer
+from utils.cache import cache
 from utils.neo4j_client import neo4j_client
+from utils.throttling import TokenBucket
 
-from .models import (BossAnswer, BossExam, BossQuestion, BossSubmission,
-                     ExerciseAnswer, ExerciseQuestion, ExerciseSet, ExerciseSubmission)
+from .judge_sync import (create_judge_submission, has_pending_items, prepare_code_answer,
+                         refresh_submission_status)
+from .models import ExerciseAnswer, ExerciseQuestion, ExerciseSet, ExerciseSubmission, QuestionBank
 
 logger = logging.getLogger(__name__)
 
@@ -76,15 +82,117 @@ def _grade_choice(question, answer):
     return is_correct, (question.score if is_correct else 0)
 
 
+# 填空题：题干中用连续三个及以上的下划线表示一个空
+BLANK_PATTERN = re.compile(r'_{3,}')
+# 填空题判分规则的默认值：按空给分、区分大小写、仅忽略首尾空格
+FILL_BLANK_RULE_DEFAULT = {'per_blank': True, 'ignore_case': False, 'space_mode': 'trim'}
+SPACE_MODES = ('ignore', 'trim', 'strict')
+
+
+def _normalize_fill_blank_rule(rule):
+    """校验填空题判分规则，只保留合法的配置项。"""
+    if not isinstance(rule, dict):
+        return {}
+    out = {}
+    if 'per_blank' in rule:
+        out['per_blank'] = bool(rule['per_blank'])
+    if 'ignore_case' in rule:
+        out['ignore_case'] = bool(rule['ignore_case'])
+    if rule.get('space_mode') in SPACE_MODES:
+        out['space_mode'] = rule['space_mode']
+    return out
+
+
+def _parse_blank_list(value):
+    """把填空题答案解析为字符串数组，兼容数组、JSON 字符串和每行一个空的纯文本。"""
+    if isinstance(value, (list, tuple)):
+        return [str(x) for x in value]
+    text = '' if value is None else str(value).strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, list):
+        return [str(x) for x in parsed]
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _grade_fill_blank(question, answer, default_rule=None):
+    """填空题判分，单题规则优先于题集默认规则。返回 (is_correct, score, 每空是否正确)。"""
+    rule = dict(FILL_BLANK_RULE_DEFAULT)
+    rule.update(_normalize_fill_blank_rule(default_rule))
+    rule.update(_normalize_fill_blank_rule(question.grading_rule))
+
+    expected = _parse_blank_list(question.correct_answer)
+    given = _parse_blank_list(answer)
+    total = len(expected)
+    if total == 0:
+        return False, 0, []
+
+    def normalize(text):
+        if rule['space_mode'] == 'ignore':
+            text = re.sub(r'\s+', '', text or '')
+        elif rule['space_mode'] == 'trim':
+            text = (text or '').strip()
+        return text.lower() if rule['ignore_case'] else text
+
+    details = []
+    correct_count = 0
+    for idx, expected_text in enumerate(expected):
+        # 每个空可以有多个可选答案，用 | 分隔
+        alternatives = {normalize(a) for a in str(expected_text).split('|')} - {''}
+        given_text = normalize(given[idx]) if idx < len(given) else ''
+        is_blank_correct = given_text in alternatives
+        correct_count += is_blank_correct
+        details.append({'correct': is_blank_correct})
+
+    if not rule['per_blank']:
+        earned = question.score if correct_count == total else 0
+    else:
+        earned = int(question.score * correct_count / total + 0.5)
+    return correct_count == total, earned, details
+
+
+def _validate_fill_blank_questions(questions):
+    """保存题集前检查题目：填空题的空与答案数量要一致，代码题必须关联题库中的题目。返回错误信息或 None。"""
+    for idx, qd in enumerate(questions or []):
+        question_type = qd.get('question_type') or 'choice'
+        if question_type == 'fill_blank':
+            blank_count = len(BLANK_PATTERN.findall(qd.get('content') or ''))
+            answer_count = len(_parse_blank_list(qd.get('correct_answer')))
+            if blank_count == 0:
+                return f'第 {idx + 1} 题是填空题，但题干中没有空（请用 ___ 表示空）'
+            if answer_count != blank_count:
+                return f'第 {idx + 1} 题有 {blank_count} 个空，但填写了 {answer_count} 个答案'
+        elif question_type == 'code':
+            problem_id = qd.get('problem_id')
+            exists = problem_id and Problem.objects.filter(
+                id=problem_id, contest__isnull=True, visible=True
+            ).exists()
+            if not exists:
+                return f'第 {idx + 1} 题是代码题，请关联一道题库中的题目'
+        if qd.get('bank_question_id') and not QuestionBank.objects.filter(id=qd['bank_question_id']).exists():
+            return f'第 {idx + 1} 题引用的试题库题目不存在'
+    return None
+
+
 def _sse(event_type, data):
     return f"data: {json.dumps({'event': event_type, **data}, ensure_ascii=False)}\n\n"
 
 
-def _serialize_question(q, include_answer=False):
+def has_pending_judge(exercise_submission):
+    """是否有代码题的作答还在等待判题机。"""
+    return exercise_submission.answers.filter(judge_submission__isnull=False, is_correct__isnull=True).exists()
+
+
+def _serialize_question(q, include_answer=False, include_problem=False):
     """Serialize a question for API response.
 
     When include_answer is False the correct_answer / explanation fields are
-    excluded so students cannot peek at the answers.
+    excluded so students cannot peek at the answers. include_problem attaches
+    the linked problem's public detail (needed to answer code questions).
     """
     data = {
         'id': q.id,
@@ -101,11 +209,15 @@ def _serialize_question(q, include_answer=False):
             'id': q.problem_id,
             '_id': getattr(problem, '_id', None),
             'title': getattr(problem, 'title', None),
+            'problem_type': problem.problem_type,
         }
-    if hasattr(q, 'topic'):
-        data['topic'] = q.topic
+        if include_problem:
+            data['problem_detail'] = ProblemSerializer(problem).data
+    is_fill_blank = q.question_type == 'fill_blank'
+    if is_fill_blank:
+        data['blank_count'] = len(BLANK_PATTERN.findall(q.content or ''))
     if include_answer:
-        data['correct_answer'] = q.correct_answer
+        data['correct_answer'] = _parse_blank_list(q.correct_answer) if is_fill_blank else q.correct_answer
         data['explanation'] = q.explanation
     return data
 
@@ -154,8 +266,7 @@ def _parse_grade_result(text, max_score):
 
 def _ai_grade_stream(question, answer, topic):
     """Generator yielding SSE event strings for AI grading of a subjective
-    question. `answer` is the student's answer record (ExerciseAnswer /
-    BossAnswer). The graded result is persisted into `answer`."""
+    question. The graded result is persisted into `answer`."""
     answer_text = answer.answer or ''
     prompt = _build_grade_prompt(question, answer_text, topic)
     full_text = ''
@@ -192,9 +303,9 @@ def _stream_response(generator):
     return response
 
 
-def _get_owned_set(user, set_id, model=ExerciseSet):
-    """Return an ExerciseSet/BossExam owned by `user` (admins own everything)."""
-    qs = model.objects.all()
+def _get_owned_set(user, set_id):
+    """Return an ExerciseSet owned by `user` (admins own everything)."""
+    qs = ExerciseSet.objects.all()
     if not user.is_admin_role():
         qs = qs.filter(created_by=user)
     return qs.filter(id=set_id).first()
@@ -254,7 +365,7 @@ def exercise_set_detail(request, set_id):
         s = ExerciseSet.objects.get(id=set_id, is_published=True)
     except ExerciseSet.DoesNotExist:
         return JsonResponse({'error': '试题集不存在'}, status=404)
-    questions = s.questions.select_related('problem').order_by('order', 'id')
+    questions = s.questions.select_related('problem', 'problem__created_by').order_by('order', 'id')
     return JsonResponse({
         'id': s.id,
         'title': s.title,
@@ -266,7 +377,7 @@ def exercise_set_detail(request, set_id):
         'show_score': s.show_score,
         'show_ranking': s.show_ranking,
         'create_time': s.create_time,
-        'questions': [_serialize_question(q, include_answer=False) for q in questions],
+        'questions': [_serialize_question(q, include_problem=True) for q in questions],
     })
 
 
@@ -298,7 +409,7 @@ def exercise_start(request, set_id):
         sub = ExerciseSubmission.objects.create(
             exercise_set=s, user=request.user, status='in_progress'
         )
-    questions = s.questions.select_related('problem').order_by('order', 'id')
+    questions = s.questions.select_related('problem', 'problem__created_by').order_by('order', 'id')
     return JsonResponse({
         'submission_id': sub.id,
         'status': sub.status,
@@ -306,7 +417,7 @@ def exercise_start(request, set_id):
         'time_limit': s.time_limit,
         'max_attempts': s.max_attempts,
         'completed_count': completed_count,
-        'questions': [_serialize_question(q, include_answer=False) for q in questions],
+        'questions': [_serialize_question(q, include_problem=True) for q in questions],
     })
 
 
@@ -324,6 +435,24 @@ def exercise_submit(request, set_id):
     if err:
         return err
     answers = data.get('answers') or []
+    # 代码题先整体校验，避免提交到一半才发现有题不合法
+    prepared = {}
+    for item in answers:
+        try:
+            q = ExerciseQuestion.objects.select_related('problem').get(id=item.get('question_id'), exercise_set=s)
+        except ExerciseQuestion.DoesNotExist:
+            continue
+        if q.question_type == 'code' and q.problem_id:
+            language, code, error = prepare_code_answer(q, item)
+            if error:
+                return JsonResponse({'error': f'第 {q.order + 1} 题：{error}'}, status=400)
+            prepared[q.id] = (language, code)
+    if prepared:
+        # 代码题会占用判题机，按与普通提交相同的频率限制
+        bucket = TokenBucket(key=str(request.user.id), redis_conn=cache, **SysOptions.throttling["user"])
+        can_consume, wait = bucket.consume()
+        if not can_consume:
+            return JsonResponse({'error': f'提交过于频繁，请 {int(wait)} 秒后再试'}, status=403)
 
     # Prefer an in_progress submission; otherwise create a new one
     sub = ExerciseSubmission.objects.filter(
@@ -340,16 +469,19 @@ def exercise_submit(request, set_id):
 
     total = 0
     pending_ai = 0
+    pending_judge = 0
     with transaction.atomic():
         for item in answers:
             qid = item.get('question_id')
             ans = item.get('answer')
+            if isinstance(ans, (list, dict)):
+                ans = json.dumps(ans, ensure_ascii=False)
             try:
                 q = ExerciseQuestion.objects.get(id=qid, exercise_set=s)
             except ExerciseQuestion.DoesNotExist:
                 continue
             obj, _ = ExerciseAnswer.objects.update_or_create(
-                submission=sub, question=q, defaults={'answer': ans}
+                submission=sub, question=q, defaults={'answer': ans, 'detail': []}
             )
             if q.question_type == 'choice':
                 is_correct, score = _grade_choice(q, ans)
@@ -358,6 +490,23 @@ def exercise_submit(request, set_id):
                 obj.ai_feedback = None
                 obj.save()
                 total += score
+            elif q.question_type == 'fill_blank':
+                is_correct, score, detail = _grade_fill_blank(q, ans, s.fill_blank_rule)
+                obj.is_correct = is_correct
+                obj.score = score
+                obj.detail = detail
+                obj.ai_feedback = None
+                obj.save()
+                total += score
+            elif q.id in prepared:
+                # 代码题：交给判题机判分，结果在判题结束后回写
+                obj.is_correct = None
+                obj.score = 0
+                obj.ai_feedback = None
+                obj.save()
+                language, code = prepared[q.id]
+                create_judge_submission(request.user, request.session.get('ip'), q, language, code, obj)
+                pending_judge += 1
             else:
                 obj.is_correct = None
                 obj.score = 0
@@ -366,7 +515,8 @@ def exercise_submit(request, set_id):
                 pending_ai += 1
 
         sub.total_score = total
-        sub.status = 'graded' if pending_ai == 0 else 'submitted'
+        # 还有题目在等待判题机或 AI 批改时，提交保持"已提交、未批改完"的状态
+        sub.status = 'graded' if pending_ai == 0 and pending_judge == 0 else 'submitted'
         sub.save()
 
     return JsonResponse({
@@ -374,6 +524,7 @@ def exercise_submit(request, set_id):
         'total_score': sub.total_score,
         'status': sub.status,
         'pending_ai_grading': pending_ai,
+        'pending_judge': pending_judge,
     })
 
 
@@ -397,9 +548,15 @@ def exercise_report(request, sub_id):
         a = answers.get(q.id)
         item = _serialize_question(q, include_answer=True)
         item['answer'] = a.answer if a else None
+        if q.question_type == 'fill_blank':
+            item['answer'] = _parse_blank_list(item['answer'])
+            item['blank_detail'] = a.detail if a else []
         item['is_correct'] = a.is_correct if a else None
         item['answer_score'] = a.score if a else 0
         item['ai_feedback'] = a.ai_feedback if a else None
+        if a and a.judge_submission_id:
+            item['judge_pending'] = a.is_correct is None
+            item['judge_detail'] = a.detail
         q_list.append(item)
 
     return JsonResponse({
@@ -414,6 +571,7 @@ def exercise_report(request, sub_id):
         'total_score': sub.total_score if show_score else None,
         'show_score': show_score,
         'status': sub.status,
+        'pending_judge': has_pending_judge(sub),
         'create_time': sub.create_time,
         'questions': q_list,
     })
@@ -471,9 +629,10 @@ def exercise_grade_stream(request, sub_id):
         return JsonResponse({'error': '作答记录不存在'}, status=404)
 
     topic = sub.exercise_set.topic
+    # 交给判题机的代码题不参与 AI 批改
     pending = list(
         sub.answers.select_related('question', 'question__problem').filter(
-            question__question_type__in=SUBJECTIVE_TYPES, ai_feedback__isnull=True
+            question__question_type__in=SUBJECTIVE_TYPES, ai_feedback__isnull=True, judge_submission__isnull=True
         )
     )
 
@@ -487,13 +646,7 @@ def exercise_grade_stream(request, sub_id):
             total += ans.score
             yield _sse('score_update', {'question_id': q.id, 'total_score': total})
 
-        sub.total_score = total
-        remaining = sub.answers.filter(
-            question__question_type__in=SUBJECTIVE_TYPES, ai_feedback__isnull=True
-        ).count()
-        if remaining == 0:
-            sub.status = 'graded'
-        sub.save()
+        refresh_submission_status(sub)
         yield _sse('done', {
             'submission_id': sub.id,
             'total_score': sub.total_score,
@@ -501,284 +654,34 @@ def exercise_grade_stream(request, sub_id):
         })
 
     return _stream_response(event_stream())
-
-
-# ===========================================================================
-# Student - BossExam
-# ===========================================================================
-@csrf_exempt
-@login_required
-def boss_exam_list(request):
-    if request.method != 'GET':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-
-    qs = BossExam.objects.filter(is_published=True).annotate(
-        question_count=Count('questions', distinct=True),
-        submission_count=Count('submissions', distinct=True),
-    ).order_by('-create_time')
-
-    submitted_ids = set(
-        BossSubmission.objects.filter(user=request.user).values_list('exam_id', flat=True)
-    )
-
-    data = []
-    for e in qs:
-        data.append({
-            'id': e.id,
-            'title': e.title,
-            'description': e.description,
-            'topic_area': e.topic_area or [],
-            'boss_topic': e.boss_topic,
-            'difficulty': e.difficulty,
-            'question_count': e.question_count,
-            'submission_count': e.submission_count,
-            'time_limit': e.time_limit,
-            'passing_score': e.passing_score,
-            'has_submitted': e.id in submitted_ids,
-        })
-    return JsonResponse({'data': data})
-
-
-@csrf_exempt
-@login_required
-def boss_exam_detail(request, exam_id):
-    if request.method != 'GET':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-    try:
-        e = BossExam.objects.get(id=exam_id, is_published=True)
-    except BossExam.DoesNotExist:
-        return JsonResponse({'error': 'Boss试卷不存在'}, status=404)
-    questions = e.questions.select_related('problem').order_by('order', 'id')
-    return JsonResponse({
-        'id': e.id,
-        'title': e.title,
-        'description': e.description,
-        'topic_area': e.topic_area or [],
-        'boss_topic': e.boss_topic,
-        'difficulty': e.difficulty,
-        'time_limit': e.time_limit,
-        'passing_score': e.passing_score,
-        'create_time': e.create_time,
-        'questions': [_serialize_question(q, include_answer=False) for q in questions],
-    })
-
-
-@csrf_exempt
-@login_required
-def boss_exam_start(request, exam_id):
-    if request.method != 'POST':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-    try:
-        e = BossExam.objects.get(id=exam_id, is_published=True)
-    except BossExam.DoesNotExist:
-        return JsonResponse({'error': 'Boss试卷不存在'}, status=404)
-    sub, created = BossSubmission.objects.get_or_create(
-        exam=e, user=request.user, status='in_progress'
-    )
-    questions = e.questions.select_related('problem').order_by('order', 'id')
-    return JsonResponse({
-        'submission_id': sub.id,
-        'status': sub.status,
-        'created': created,
-        'questions': [_serialize_question(q, include_answer=False) for q in questions],
-    })
-
-
-@csrf_exempt
-@login_required
-def boss_exam_submit(request, exam_id):
-    if request.method != 'POST':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-    try:
-        e = BossExam.objects.get(id=exam_id, is_published=True)
-    except BossExam.DoesNotExist:
-        return JsonResponse({'error': 'Boss试卷不存在'}, status=404)
-
-    data, err = _parse_json_body(request)
-    if err:
-        return err
-    answers = data.get('answers') or []
-
-    sub = BossSubmission.objects.filter(
-        exam=e, user=request.user
-    ).order_by('-create_time').first()
-    if sub is None:
-        sub = BossSubmission.objects.create(exam=e, user=request.user, status='submitted')
-
-    total = 0
-    pending_ai = 0
-    with transaction.atomic():
-        for item in answers:
-            qid = item.get('question_id')
-            ans = item.get('answer')
-            try:
-                q = BossQuestion.objects.get(id=qid, exam=e)
-            except BossQuestion.DoesNotExist:
-                continue
-            obj, _ = BossAnswer.objects.update_or_create(
-                submission=sub, question=q, defaults={'answer': ans}
-            )
-            if q.question_type == 'choice':
-                is_correct, score = _grade_choice(q, ans)
-                obj.is_correct = is_correct
-                obj.score = score
-                obj.ai_feedback = None
-                obj.save()
-                total += score
-            else:
-                obj.is_correct = None
-                obj.score = 0
-                obj.ai_feedback = None
-                obj.save()
-                pending_ai += 1
-
-        sub.total_score = total
-        sub.status = 'graded' if pending_ai == 0 else 'submitted'
-        sub.completed_at = timezone.now()
-        sub.passed = total >= (e.passing_score or 0)
-        sub.save()
-
-    return JsonResponse({
-        'submission_id': sub.id,
-        'total_score': sub.total_score,
-        'status': sub.status,
-        'passed': sub.passed,
-        'pending_ai_grading': pending_ai,
-    })
-
-
-@csrf_exempt
-@login_required
-def boss_exam_report(request, sub_id):
-    if request.method != 'GET':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-    try:
-        sub = BossSubmission.objects.select_related('exam').get(id=sub_id, user=request.user)
-    except BossSubmission.DoesNotExist:
-        return JsonResponse({'error': '作答记录不存在'}, status=404)
-
-    answers = {a.question_id: a for a in sub.answers.select_related('question', 'question__problem')}
-    questions = sub.exam.questions.select_related('problem').order_by('order', 'id')
-    q_list = []
-    for q in questions:
-        a = answers.get(q.id)
-        item = _serialize_question(q, include_answer=True)
-        item['answer'] = a.answer if a else None
-        item['is_correct'] = a.is_correct if a else None
-        item['answer_score'] = a.score if a else 0
-        item['ai_feedback'] = a.ai_feedback if a else None
-        q_list.append(item)
-
-    return JsonResponse({
-        'submission_id': sub.id,
-        'exam': {
-            'id': sub.exam.id,
-            'title': sub.exam.title,
-            'boss_topic': sub.exam.boss_topic,
-            'topic_area': sub.exam.topic_area or [],
-            'difficulty': sub.exam.difficulty,
-            'passing_score': sub.exam.passing_score,
-        },
-        'total_score': sub.total_score,
-        'status': sub.status,
-        'passed': sub.passed,
-        'ai_evaluation': sub.ai_evaluation,
-        'create_time': sub.create_time,
-        'completed_at': sub.completed_at,
-        'questions': q_list,
-    })
-
-
-@csrf_exempt
-@login_required
-def boss_grade_stream(request, sub_id):
-    if request.method != 'POST':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-    try:
-        sub = BossSubmission.objects.select_related('exam').get(id=sub_id, user=request.user)
-    except BossSubmission.DoesNotExist:
-        return JsonResponse({'error': '作答记录不存在'}, status=404)
-
-    exam = sub.exam
-    pending = list(
-        sub.answers.select_related('question', 'question__problem').filter(
-            question__question_type__in=SUBJECTIVE_TYPES, ai_feedback__isnull=True
-        )
-    )
-
-    def event_stream():
-        yield _sse('start', {'submission_id': sub.id, 'count': len(pending)})
-        total = sub.total_score
-        graded_summary = []
-        for ans in pending:
-            q = ans.question
-            topic = q.topic or exam.boss_topic
-            for sse in _ai_grade_stream(q, ans, topic):
-                yield sse
-            total += ans.score
-            graded_summary.append({
-                'topic': q.topic,
-                'score': ans.score,
-                'max_score': q.score,
-            })
-            yield _sse('score_update', {'question_id': q.id, 'total_score': total})
-
-        sub.total_score = total
-        sub.passed = total >= (exam.passing_score or 0)
-        remaining = sub.answers.filter(
-            question__question_type__in=SUBJECTIVE_TYPES, ai_feedback__isnull=True
-        ).count()
-        if remaining == 0:
-            sub.status = 'graded'
-        sub.save()
-
-        # Overall AI evaluation of the boss exam performance
-        yield _sse('evaluation_start', {})
-        eval_prompt = _build_boss_evaluation_prompt(exam, sub, graded_summary)
-        eval_text = ''
-        try:
-            for chunk in ask_ai_stream(eval_prompt):
-                eval_text += chunk
-                yield _sse('evaluation_chunk', {'text': chunk})
-        except Exception as e:
-            logger.exception("ask_ai_stream failed during boss evaluation")
-            eval_text = f"生成总体评价时出错：{e}"
-            yield _sse('error', {'error': str(e)})
-        sub.ai_evaluation = eval_text
-        sub.save()
-        yield _sse('evaluation_done', {'evaluation': eval_text})
-
-        yield _sse('done', {
-            'submission_id': sub.id,
-            'total_score': sub.total_score,
-            'status': sub.status,
-            'passed': sub.passed,
-        })
-
-    return _stream_response(event_stream())
-
-
-def _build_boss_evaluation_prompt(exam, sub, graded_summary):
-    summary_text = '\n'.join(
-        f"- 知识点 {g.get('topic') or '未指定'}：得分 {g.get('score')}/{g.get('max_score')}"
-        for g in graded_summary
-    ) or '（无主观题）'
-    return (
-        "你是编程教学助教，请根据学生在 Boss 试卷上的整体作答情况给出总体评价与提升建议。\n\n"
-        f"【试卷标题】{exam.title}\n"
-        f"【知识收敛节点（Boss）】{exam.boss_topic}\n"
-        f"【知识范围】{', '.join(exam.topic_area or [])}\n"
-        f"【总分】{sub.total_score}\n"
-        f"【及格线】{exam.passing_score}\n"
-        f"【是否通过】{'通过' if sub.passed else '未通过'}\n"
-        f"【各主观题得分】\n{summary_text}\n\n"
-        "请用中文给出：1. 总体评价 2. 薄弱知识点 3. 后续学习建议。"
-    )
 
 
 # ===========================================================================
 # Teacher - ExerciseSet
 # ===========================================================================
+@csrf_exempt
+@teacher_required
+def teacher_problem_lookup(request):
+    """按题号或标题搜索题库中的编程题，供教师为题集代码题选择关联题目。"""
+    if request.method != 'GET':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+    keyword = (request.GET.get('keyword') or '').strip()
+    qs = Problem.objects.filter(contest__isnull=True, visible=True)
+    if keyword:
+        condition = Q(title__icontains=keyword)
+        if keyword.isdigit():
+            condition |= Q(_id=int(keyword))
+        qs = qs.filter(condition)
+    qs = qs.order_by('-id')[:20]
+    return JsonResponse({'data': [{
+        'id': p.id,
+        '_id': p._id,
+        'title': p.title,
+        'languages': p.languages,
+        'problem_type': p.problem_type,
+    } for p in qs]})
+
+
 @csrf_exempt
 @teacher_required
 def teacher_exercise_set_list(request):
@@ -798,15 +701,23 @@ def teacher_exercise_set_list(request):
     data = []
     for s in qs:
         questions = []
-        for q in s.questions.order_by('order', 'id'):
+        for q in s.questions.select_related('problem').order_by('order', 'id'):
+            correct_answer = q.correct_answer or ''
+            if q.question_type == 'fill_blank':
+                correct_answer = _parse_blank_list(correct_answer)
             questions.append({
                 'question_type': q.question_type,
                 'content': q.content,
                 'choices': q.choices or [],
-                'correct_answer': q.correct_answer or '',
+                'correct_answer': correct_answer,
+                'grading_rule': q.grading_rule or {},
                 'score': q.score,
                 'explanation': q.explanation or '',
+                'bank_question_id': q.bank_question_id,
                 'problem_id': q.problem_id,
+                'problem': {'id': q.problem_id, '_id': q.problem._id, 'title': q.problem.title,
+                            'languages': q.problem.languages, 'problem_type': q.problem.problem_type}
+                if q.problem_id else None,
             })
         data.append({
             'id': s.id,
@@ -819,6 +730,7 @@ def teacher_exercise_set_list(request):
             'max_attempts': s.max_attempts,
             'show_score': s.show_score,
             'show_ranking': s.show_ranking,
+            'fill_blank_rule': s.fill_blank_rule or {},
             'question_count': s.question_count,
             'submission_count': s.submission_count,
             'create_time': s.create_time,
@@ -828,18 +740,30 @@ def teacher_exercise_set_list(request):
     return JsonResponse({'data': data})
 
 
+def _normalize_question_fields(question_type, data):
+    """整理题目的内容字段，题集题目与试题库题目共用。"""
+    correct_answer = data.get('correct_answer')
+    if question_type == 'fill_blank':
+        correct_answer = json.dumps(_parse_blank_list(correct_answer), ensure_ascii=False)
+    return {
+        'question_type': question_type,
+        'content': data.get('content') or '',
+        'choices': data.get('choices') or [],
+        'correct_answer': correct_answer,
+        'explanation': data.get('explanation'),
+    }
+
+
 def _build_exercise_questions(set_obj, questions):
     for idx, qd in enumerate(questions or []):
         ExerciseQuestion.objects.create(
             exercise_set=set_obj,
             problem_id=qd.get('problem_id'),
+            bank_question_id=qd.get('bank_question_id'),
             order=qd.get('order', idx),
-            question_type=qd.get('question_type') or 'choice',
-            content=qd.get('content') or '',
-            choices=qd.get('choices') or [],
-            correct_answer=qd.get('correct_answer'),
+            **_normalize_question_fields(qd.get('question_type') or 'choice', qd),
+            grading_rule=_normalize_fill_blank_rule(qd.get('grading_rule')),
             score=qd.get('score', 10),
-            explanation=qd.get('explanation'),
         )
 
 
@@ -854,6 +778,9 @@ def teacher_exercise_set_create(request):
     title = (data.get('title') or '').strip()
     if not title:
         return JsonResponse({'error': 'title is required'}, status=400)
+    error = _validate_fill_blank_questions(data.get('questions'))
+    if error:
+        return JsonResponse({'error': error}, status=400)
 
     with transaction.atomic():
         s = ExerciseSet.objects.create(
@@ -865,6 +792,7 @@ def teacher_exercise_set_create(request):
             max_attempts=data.get('max_attempts'),
             show_score=data.get('show_score', True),
             show_ranking=data.get('show_ranking', True),
+            fill_blank_rule=_normalize_fill_blank_rule(data.get('fill_blank_rule')),
             created_by=request.user,
             meta=data.get('meta') or {},
         )
@@ -877,12 +805,16 @@ def teacher_exercise_set_create(request):
 def teacher_exercise_set_update(request, set_id):
     if request.method != 'PUT':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
-    s = _get_owned_set(request.user, set_id, ExerciseSet)
+    s = _get_owned_set(request.user, set_id)
     if s is None:
         return JsonResponse({'error': '试题集不存在'}, status=404)
     data, err = _parse_json_body(request)
     if err:
         return err
+    if 'questions' in data:
+        error = _validate_fill_blank_questions(data.get('questions'))
+        if error:
+            return JsonResponse({'error': error}, status=400)
 
     with transaction.atomic():
         if 'title' in data:
@@ -901,6 +833,8 @@ def teacher_exercise_set_update(request, set_id):
             s.show_score = bool(data.get('show_score'))
         if 'show_ranking' in data:
             s.show_ranking = bool(data.get('show_ranking'))
+        if 'fill_blank_rule' in data:
+            s.fill_blank_rule = _normalize_fill_blank_rule(data.get('fill_blank_rule'))
         if 'meta' in data:
             s.meta = data.get('meta') or {}
         if 'is_published' in data:
@@ -918,7 +852,7 @@ def teacher_exercise_set_update(request, set_id):
 def teacher_exercise_set_delete(request, set_id):
     if request.method != 'DELETE':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
-    s = _get_owned_set(request.user, set_id, ExerciseSet)
+    s = _get_owned_set(request.user, set_id)
     if s is None:
         return JsonResponse({'error': '试题集不存在'}, status=404)
     s.delete()
@@ -930,7 +864,7 @@ def teacher_exercise_set_delete(request, set_id):
 def teacher_exercise_set_publish(request, set_id):
     if request.method != 'POST':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
-    s = _get_owned_set(request.user, set_id, ExerciseSet)
+    s = _get_owned_set(request.user, set_id)
     if s is None:
         return JsonResponse({'error': '试题集不存在'}, status=404)
     s.is_published = not s.is_published
@@ -956,7 +890,7 @@ def teacher_ai_generate_questions(request):
         return JsonResponse({'error': '请指定知识点'}, status=400)
 
     diff_text = {'Low': '简单', 'Mid': '中等', 'High': '困难'}.get(difficulty, '中等')
-    type_text = '选择题' if q_type == 'choice' else '简答题'
+    type_text = {'choice': '选择题', 'fill_blank': '填空题'}.get(q_type, '简答题')
 
     prompt = (
         f"你是编程教学出题专家。请根据知识点【{topic}】，生成{count}道{diff_text}难度的高质量{type_text}。\n\n"
@@ -971,6 +905,14 @@ def teacher_ai_generate_questions(request):
             '{"key":"C","text":"选项C内容"},{"key":"D","text":"选项D内容"}],"correct_answer":"B",'
             '"score":10,"explanation":"解析说明"},'
             '{"content":"第2题题干","choices":[...同上...],"correct_answer":"A","score":10,"explanation":"解析说明"}]'
+        )
+    elif q_type == 'fill_blank':
+        prompt += (
+            '每道题的题干中用___（三个连续下划线）表示一个空，每道题1到3个空，不得包含choices字段。\n'
+            'correct_answer为字符串数组，按空的先后顺序每个空一项；一个空有多个可选答案时用|分隔。\n'
+            '示例格式：\n'
+            '[{"content":"第1题题干___","correct_answer":["答案1|答案1的另一种写法"],"score":10,"explanation":"解析说明"},'
+            '{"content":"第2题题干___和___","correct_answer":["答案1","答案2"],"score":10,"explanation":"解析说明"}]'
         )
     else:
         prompt += (
@@ -1007,7 +949,7 @@ def teacher_ai_generate_questions(request):
             continue
         q['question_type'] = q_type
         if 'score' not in q or not q['score']:
-            q['score'] = 10 if q_type == 'choice' else 15
+            q['score'] = 15 if q_type == 'short_answer' else 10
         if 'explanation' not in q:
             q['explanation'] = ''
         if 'order' not in q:
@@ -1031,6 +973,12 @@ def teacher_ai_generate_questions(request):
             if ans not in valid_keys:
                 ans = 'A'
             q['correct_answer'] = ans
+        elif q_type == 'fill_blank':
+            q.pop('choices', None)
+            # 答案数量与题干中的空对不上时按空的数量补齐或截断，由教师在编辑器里检查
+            blank_count = len(BLANK_PATTERN.findall(q.get('content') or ''))
+            answers = _parse_blank_list(q.get('correct_answer'))
+            q['correct_answer'] = (answers + [''] * blank_count)[:blank_count]
         else:
             # short_answer: remove choices, ensure text answer
             q.pop('choices', None)
@@ -1048,7 +996,7 @@ def teacher_ai_generate_questions(request):
 def teacher_exercise_submissions(request, set_id):
     if request.method != 'GET':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
-    s = _get_owned_set(request.user, set_id, ExerciseSet)
+    s = _get_owned_set(request.user, set_id)
     if s is None:
         return JsonResponse({'error': '试题集不存在'}, status=404)
     subs = s.submissions.select_related('user').order_by('-create_time')
@@ -1066,147 +1014,154 @@ def teacher_exercise_submissions(request, set_id):
     return JsonResponse({'data': data})
 
 
-# ===========================================================================
-# Teacher - BossExam
-# ===========================================================================
+# ---------------------------------------------------------------------------
+# Teacher - QuestionBank
+# ---------------------------------------------------------------------------
+def _get_bank_question(user, question_id):
+    """试题库题目对所有教师可见，但只有创建者和管理员可以修改。返回 (题目, 错误响应)。"""
+    bank_question = QuestionBank.objects.filter(id=question_id).first()
+    if bank_question is None:
+        return None, JsonResponse({'error': '试题库题目不存在'}, status=404)
+    if not (user.is_admin_role() or bank_question.created_by_id == user.id):
+        return None, JsonResponse({'error': '只能修改自己创建的题目'}, status=403)
+    return bank_question, None
+
+
+def _serialize_bank_question(bank_question, ref_count, user):
+    correct_answer = bank_question.correct_answer or ''
+    if bank_question.question_type == 'fill_blank':
+        correct_answer = _parse_blank_list(correct_answer)
+    return {
+        'id': bank_question.id,
+        'question_type': bank_question.question_type,
+        'content': bank_question.content,
+        'choices': bank_question.choices or [],
+        'correct_answer': correct_answer,
+        'grading_rule': bank_question.grading_rule or {},
+        'explanation': bank_question.explanation or '',
+        'default_score': bank_question.default_score,
+        'topic': bank_question.topic or '',
+        'difficulty': bank_question.difficulty,
+        'ref_count': ref_count,
+        'can_edit': user.is_admin_role() or bank_question.created_by_id == user.id,
+        'create_time': bank_question.create_time,
+        'update_time': bank_question.update_time,
+    }
+
+
+def _bank_question_meta(data):
+    """试题库题目除内容以外的属性。"""
+    return {
+        'grading_rule': _normalize_fill_blank_rule(data.get('grading_rule')),
+        'default_score': data.get('default_score') or 10,
+        'topic': (data.get('topic') or '').strip() or None,
+        'difficulty': data.get('difficulty') or 'Mid',
+    }
+
+
 @csrf_exempt
 @teacher_required
-def teacher_boss_exam_list(request):
+def teacher_bank_question_list(request):
     if request.method != 'GET':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
-    qs = BossExam.objects.all()
-    if not request.user.is_admin_role():
-        qs = qs.filter(created_by=request.user)
-    qs = qs.annotate(
-        question_count=Count('questions', distinct=True),
-        submission_count=Count('submissions', distinct=True),
-    ).order_by('-create_time')
-
-    data = []
-    for e in qs:
-        data.append({
-            'id': e.id,
-            'title': e.title,
-            'description': e.description,
-            'topic_area': e.topic_area or [],
-            'boss_topic': e.boss_topic,
-            'difficulty': e.difficulty,
-            'is_published': e.is_published,
-            'time_limit': e.time_limit,
-            'passing_score': e.passing_score,
-            'question_count': e.question_count,
-            'submission_count': e.submission_count,
-            'create_time': e.create_time,
-        })
-    return JsonResponse({'data': data})
-
-
-def _build_boss_questions(exam_obj, questions):
-    for idx, qd in enumerate(questions or []):
-        BossQuestion.objects.create(
-            exam=exam_obj,
-            problem_id=qd.get('problem_id'),
-            order=qd.get('order', idx),
-            question_type=qd.get('question_type') or 'choice',
-            content=qd.get('content') or '',
-            choices=qd.get('choices') or [],
-            correct_answer=qd.get('correct_answer'),
-            score=qd.get('score', 10),
-            topic=qd.get('topic'),
-        )
+    qs = QuestionBank.objects.all()
+    for field in ('question_type', 'topic', 'difficulty'):
+        value = request.GET.get(field)
+        if value:
+            qs = qs.filter(**{field: value})
+    keyword = (request.GET.get('keyword') or '').strip()
+    if keyword:
+        qs = qs.filter(content__icontains=keyword)
+    ref_counts = {
+        row['bank_question_id']: row['n']
+        for row in ExerciseQuestion.objects.exclude(bank_question__isnull=True)
+        .values('bank_question_id').annotate(n=Count('id'))
+    }
+    data = [_serialize_bank_question(b, ref_counts.get(b.id, 0), request.user) for b in qs]
+    # 知识点选项取自整个试题库，不受筛选条件影响
+    topics = sorted({t.strip() for t in QuestionBank.objects.values_list('topic', flat=True).distinct() if t and t.strip()})
+    return JsonResponse({'data': data, 'topics': topics})
 
 
 @csrf_exempt
 @teacher_required
-def teacher_boss_exam_create(request):
+def teacher_bank_question_create(request):
     if request.method != 'POST':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
     data, err = _parse_json_body(request)
     if err:
         return err
-    title = (data.get('title') or '').strip()
-    boss_topic = (data.get('boss_topic') or '').strip()
-    if not title:
-        return JsonResponse({'error': 'title is required'}, status=400)
-    if not boss_topic:
-        return JsonResponse({'error': 'boss_topic is required'}, status=400)
-
-    with transaction.atomic():
-        e = BossExam.objects.create(
-            title=title,
-            description=data.get('description'),
-            topic_area=data.get('topic_area') or [],
-            boss_topic=boss_topic,
-            difficulty=data.get('difficulty') or 'Mid',
-            created_by=request.user,
-            time_limit=data.get('time_limit'),
-            passing_score=data.get('passing_score', 60),
-        )
-        _build_boss_questions(e, data.get('questions'))
-    return JsonResponse({'success': True, 'id': e.id})
+    error = _validate_fill_blank_questions([data])
+    if error:
+        return JsonResponse({'error': error}, status=400)
+    bank_question = QuestionBank.objects.create(
+        created_by=request.user,
+        **_normalize_question_fields(data.get('question_type') or 'choice', data),
+        **_bank_question_meta(data),
+    )
+    return JsonResponse({'success': True, 'id': bank_question.id})
 
 
 @csrf_exempt
 @teacher_required
-def teacher_boss_exam_update(request, exam_id):
+def teacher_bank_question_bulk_create(request):
+    """把一批题目（例如 AI 生成的）存入试题库。"""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+    data, err = _parse_json_body(request)
+    if err:
+        return err
+    questions = data.get('questions') or []
+    error = _validate_fill_blank_questions(questions)
+    if error:
+        return JsonResponse({'error': error}, status=400)
+    bank_questions = [QuestionBank(created_by=request.user,
+                                   **_normalize_question_fields(qd.get('question_type') or 'choice', qd),
+                                   **_bank_question_meta({**_bank_question_defaults(qd), **qd}))
+                      for qd in questions]
+    QuestionBank.objects.bulk_create(bank_questions)
+    return JsonResponse({'success': True, 'count': len(bank_questions)})
+
+
+def _bank_question_defaults(qd):
+    return {'default_score': qd.get('score') or 10}
+
+
+@csrf_exempt
+@teacher_required
+def teacher_bank_question_update(request, question_id):
     if request.method != 'PUT':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
-    e = _get_owned_set(request.user, exam_id, BossExam)
-    if e is None:
-        return JsonResponse({'error': 'Boss试卷不存在'}, status=404)
+    bank_question, err = _get_bank_question(request.user, question_id)
+    if err:
+        return err
     data, err = _parse_json_body(request)
     if err:
         return err
+    error = _validate_fill_blank_questions([data])
+    if error:
+        return JsonResponse({'error': error}, status=400)
 
-    with transaction.atomic():
-        if 'title' in data:
-            e.title = (data.get('title') or '').strip() or e.title
-        if 'description' in data:
-            e.description = data.get('description')
-        if 'topic_area' in data:
-            e.topic_area = data.get('topic_area') or []
-        if 'boss_topic' in data:
-            e.boss_topic = (data.get('boss_topic') or '').strip() or e.boss_topic
-        if 'difficulty' in data:
-            e.difficulty = data.get('difficulty') or 'Mid'
-        if 'time_limit' in data:
-            e.time_limit = data.get('time_limit')
-        if 'passing_score' in data:
-            e.passing_score = data.get('passing_score', 60)
-        if 'is_published' in data:
-            e.is_published = bool(data.get('is_published'))
-        e.save()
-
-        if 'questions' in data:
-            e.questions.all().delete()
-            _build_boss_questions(e, data.get('questions'))
-    return JsonResponse({'success': True, 'id': e.id})
+    fields = _normalize_question_fields(data.get('question_type') or 'choice', data)
+    for name, value in {**fields, **_bank_question_meta(data)}.items():
+        setattr(bank_question, name, value)
+    bank_question.save()
+    # 同步到所有引用该题的题集；分值和单题判分规则由各题集自己决定
+    bank_question.exercise_questions.update(**fields)
+    return JsonResponse({'success': True, 'ref_count': bank_question.exercise_questions.count()})
 
 
 @csrf_exempt
 @teacher_required
-def teacher_boss_exam_delete(request, exam_id):
+def teacher_bank_question_delete(request, question_id):
     if request.method != 'DELETE':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
-    e = _get_owned_set(request.user, exam_id, BossExam)
-    if e is None:
-        return JsonResponse({'error': 'Boss试卷不存在'}, status=404)
-    e.delete()
+    bank_question, err = _get_bank_question(request.user, question_id)
+    if err:
+        return err
+    # 引用该题的题集会保留各自的题目副本
+    bank_question.delete()
     return JsonResponse({'success': True})
-
-
-@csrf_exempt
-@teacher_required
-def teacher_boss_exam_publish(request, exam_id):
-    if request.method != 'POST':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-    e = _get_owned_set(request.user, exam_id, BossExam)
-    if e is None:
-        return JsonResponse({'error': 'Boss试卷不存在'}, status=404)
-    e.is_published = not e.is_published
-    e.save(update_fields=['is_published'])
-    return JsonResponse({'success': True, 'is_published': e.is_published})
-
 
 # ===========================================================================
 # Teacher - Students & Topics
@@ -1380,15 +1335,11 @@ def teacher_stats(request):
 
     # ---- 基础范围：仅统计本教师可见数据（admin 可见全部） ----
     set_qs = ExerciseSet.objects.all()
-    boss_qs = BossExam.objects.all()
     if not request.user.is_admin_role():
         set_qs = set_qs.filter(created_by=request.user)
-        boss_qs = boss_qs.filter(created_by=request.user)
 
     exercise_subs = ExerciseSubmission.objects.filter(exercise_set__in=set_qs)
-    boss_subs = BossSubmission.objects.filter(exam__in=boss_qs)
     graded_exercise = exercise_subs.filter(status='graded')
-    graded_boss = boss_subs.filter(status='graded')
 
     # ---- 汇总指标 ----
     total_students = User.objects.filter(is_disabled=False).exclude(
@@ -1396,13 +1347,10 @@ def teacher_stats(request):
     ).count()
     total_sets = set_qs.count()
     published_sets = set_qs.filter(is_published=True).count()
-    total_boss = boss_qs.count()
-    total_submissions = exercise_subs.count() + boss_subs.count()
-    graded_submissions = graded_exercise.count() + graded_boss.count()
+    total_submissions = exercise_subs.count()
+    graded_submissions = graded_exercise.count()
 
-    all_scores = list(graded_exercise.values_list('total_score', flat=True)) + \
-        list(graded_boss.values_list('total_score', flat=True))
-    all_scores = [s or 0 for s in all_scores]
+    all_scores = [s or 0 for s in graded_exercise.values_list('total_score', flat=True)]
     avg_score = round(sum(all_scores) / len(all_scores), 1) if all_scores else 0
     pass_count = sum(1 for s in all_scores if s >= 60)
     pass_rate = round(pass_count / len(all_scores) * 100, 1) if all_scores else 0
@@ -1411,7 +1359,6 @@ def teacher_stats(request):
         'total_students': total_students,
         'total_sets': total_sets,
         'published_sets': published_sets,
-        'total_boss': total_boss,
         'total_submissions': total_submissions,
         'graded_submissions': graded_submissions,
         'avg_score': avg_score,
@@ -1460,8 +1407,7 @@ def teacher_stats(request):
     for i in range(14):
         d = (fourteen_days_ago + timedelta(days=i)).date()
         trend_map[d.isoformat()] = 0
-    for sub in list(exercise_subs.filter(create_time__gte=fourteen_days_ago)) + \
-            list(boss_subs.filter(create_time__gte=fourteen_days_ago)):
+    for sub in exercise_subs.filter(create_time__gte=fourteen_days_ago):
         key = sub.create_time.date().isoformat()
         if key in trend_map:
             trend_map[key] += 1
@@ -1487,7 +1433,7 @@ def teacher_stats(request):
 
     # ---- 近期提交 ----
     recent = []
-    for s in list(exercise_subs.select_related('user', 'exercise_set').order_by('-create_time')[:8]):
+    for s in exercise_subs.select_related('user', 'exercise_set').order_by('-create_time')[:8]:
         recent.append({
             'id': s.id,
             'username': s.user.username,
@@ -1497,18 +1443,6 @@ def teacher_stats(request):
             'status': s.status,
             'created': s.create_time,
         })
-    for s in list(boss_subs.select_related('user', 'exam').order_by('-create_time')[:8]):
-        recent.append({
-            'id': s.id,
-            'username': s.user.username,
-            'title': s.exam.title,
-            'type': 'boss',
-            'score': s.total_score,
-            'status': s.status,
-            'created': s.create_time,
-        })
-    recent.sort(key=lambda x: x['created'], reverse=True)
-    recent = recent[:8]
 
     return JsonResponse({
         'summary': summary,

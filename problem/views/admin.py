@@ -25,14 +25,15 @@ from utils.api import APIView, CSRFExemptAPIView, validate_serializer, APIError
 from utils.constants import Difficulty
 from utils.shortcuts import rand_str, natural_sort_key
 from utils.tasks import delete_files
-from ..models import Problem, ProblemRuleType, ProblemTag
+from ..models import Problem, ProblemRuleType, ProblemType, ProblemTag
 from ..serializers import (CreateContestProblemSerializer, CompileSPJSerializer,
                            CreateProblemSerializer, EditProblemSerializer, EditContestProblemSerializer,
                            ProblemAdminSerializer, TestCaseUploadForm, ContestProblemMakePublicSerializer,
                            AddContestProblemSerializer, ExportProblemSerializer,
                            ExportProblemRequestSerialzier, UploadProblemForm, ImportProblemSerializer,
                            FPSProblemSerializer)
-from ..utils import TEMPLATE_BASE, build_problem_template
+from ..utils import (TEMPLATE_BASE, build_problem_template, count_code_blanks, parse_problem_template,
+                     MAX_BLANK_COUNT)
 from ..serializers import GenerateProblemWithAISerializer, GeneratedProblemSerializer
 from ..utils.ai import generate_problem_by_ai
 from rest_framework.permissions import IsAdminUser
@@ -261,6 +262,25 @@ class ProblemBase(APIView):
                 total_score += item["score"]
             data["total_score"] = total_score
         data["languages"] = list(data["languages"])
+        return self.check_problem_type(data)
+
+    def check_problem_type(self, data):
+        """按题目类型检查代码模板与测试点。"""
+        problem_type = data["problem_type"]
+        template = data["template"]
+        if problem_type == ProblemType.FILL_BLANK:
+            if len(data["languages"]) != 1 or data["languages"][0] not in template:
+                return "编程填空题必须且只能启用一种语言并提供代码模板"
+            blank_count = count_code_blanks(template[data["languages"][0]])
+            if not 0 < blank_count <= MAX_BLANK_COUNT:
+                return f"编程填空题的代码模板需要有 1 到 {MAX_BLANK_COUNT} 个空（用 ___ 表示）"
+            if not data["test_case_score"]:
+                return "编程填空题必须上传测试点"
+        elif problem_type == ProblemType.FUNCTION:
+            for language in data["languages"]:
+                if not parse_problem_template(template.get(language, ""))["template"].strip():
+                    return f"函数题的 {language} 模板必须填写可编辑区"
+        return None
 
 
 class ProblemAPI(ProblemBase):
