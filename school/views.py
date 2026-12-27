@@ -511,7 +511,13 @@ class ExamFinishAPI(SchoolAPIView):
         if not check_is_id(eid):
             return self.error("考试不存在")
         p = ExamParticipation.objects.select_for_update().filter(exam_id=eid, user=request.user).first()
-        if not p or not p.exam.visible or not options(p.exam).get("allow_early_submit"):
+        if not p or not p.exam.visible:
+            return self.error("没有有效的答卷")
+        policy = options(p.exam)
+        if request.data.get("exit") is True:
+            if policy["exit_policy"] != "submit":
+                return self.error("本场未开启退出交卷")
+        elif not policy.get("allow_early_submit"):
             return self.error("不允许提前交卷")
         if p.exam.candidates.filter(user=request.user, submitted_at__isnull=False).exists():
             return self.success()
@@ -571,7 +577,7 @@ class ExamEnterAPI(SchoolAPIView):
                 "description": exam.description, "show_verdict": show, "is_late": exam.exam_type == "homework" and now() >= exam.end_time,
                 "allow_early_submit": settings.get("allow_early_submit", False),
                 "disable_ai": settings.get("disable_ai", False),
-                "require_fullscreen": settings.get("require_fullscreen", False),
+                "exit_policy": settings["exit_policy"], "require_fullscreen": settings["require_fullscreen"],
                 "monitor_counts": {r["event_type"]: r["total"] for r in
                                    exam.monitor_logs.filter(user=request.user).order_by().values("event_type").annotate(total=Count("pk"))},
                 "pending_drafts": list(p.drafts.filter(unsubmitted=True).values("problem_id", "language")),

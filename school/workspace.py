@@ -60,7 +60,7 @@ class ExamSessionAPI(SchoolAPIView):
             "end": (p.deadline if p else exam.base_deadline).astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
             "remain_seconds": left, "duration_minutes": exam.duration_minutes,
             "max_submissions": exam.max_submissions, "anti_switch_screen": exam.anti_switch_screen,
-            "require_fullscreen": settings.get("require_fullscreen", False),
+            "exit_policy": settings["exit_policy"], "require_fullscreen": settings["require_fullscreen"],
             "disable_ai": settings.get("disable_ai", False), "is_late": exam.exam_type == "homework" and now() >= exam.end_time,
         })
 

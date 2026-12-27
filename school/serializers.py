@@ -71,6 +71,7 @@ class CreateExamSerializer(serializers.Serializer):
     class_ids = serializers.ListField(child=serializers.IntegerField(), allow_empty=False)
     paper_count = serializers.IntegerField(default=1, min_value=1, max_value=10)
     show_verdict = serializers.BooleanField(default=True)
+    exit_policy = serializers.ChoiceField(choices=("allow", "block", "submit"), default="allow")
     allow_early_submit = serializers.BooleanField(default=False)
     disable_ai = serializers.BooleanField(default=False)
     require_fullscreen = serializers.BooleanField(default=False)

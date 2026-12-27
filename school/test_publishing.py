@@ -265,6 +265,19 @@ class PublishingTests(ExamFixtures, TestCase):
         req.user = self.alice
         self.assertIsNotNone(resolve(req.path).func(req).data["error"])
 
+    def test_exit_policy_and_legacy_fullscreen(self):
+        for mode in ("allow", "block", "submit"):
+            exam = self.start_exam(exit_policy=mode, allow_early_submit=False)
+            args = dict(user=self.alice, exam_id=exam.pk)
+            self.assertEqual(self.call("enter", **args)["exit_policy"], mode)
+            self.call("finish", fail=True, **args)
+            self.call("finish", exit=True, fail=mode != "submit", **args)
+            state = self.call("session", method="get", **args)["state"]
+            self.assertEqual(state, "submitted" if mode == "submit" else "active")
+        from .publishing import options
+        self.assertTrue(options(Exam(exam_type="exam"))["require_fullscreen"])
+        self.assertFalse(options(Exam(exam_type="homework"))["require_fullscreen"])
+
     def test_fullscreen_before_entry_and_deadline(self):
         exam = self.start_exam(require_fullscreen=True, duration_minutes=20)
         args = dict(user=self.alice, exam_id=exam.pk)

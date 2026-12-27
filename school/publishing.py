@@ -180,7 +180,10 @@ def question_map(exam):
 
 
 def options(exam):
-    return exam.plan.payload if hasattr(exam, "plan") else {}
+    defaults = {"require_fullscreen": exam.exam_type == "exam", "exit_policy": "allow"}
+    if hasattr(exam, "plan"):
+        defaults.update(exam.plan.payload)
+    return defaults
 
 
 def may_enter(exam, user):
