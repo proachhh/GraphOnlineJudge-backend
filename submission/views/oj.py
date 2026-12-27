@@ -105,7 +105,7 @@ class SubmissionAPI(APIView):
         if not submission_id:
             return self.error("Parameter id doesn't exist")
         try:
-            submission = Submission.objects.select_related("problem").get(id=submission_id)
+            submission = Submission.objects.select_related("problem").get(exam_id=None, id=submission_id)
         except Submission.DoesNotExist:
             return self.error("Submission doesn't exist")
         if not submission.check_user_permission(request.user):
@@ -187,7 +187,7 @@ class SubmissionAPI(APIView):
         share submission
         """
         try:
-            submission = Submission.objects.select_related("problem").get(id=request.data["id"])
+            submission = Submission.objects.select_related("problem").get(exam_id=None, id=request.data["id"])
         except Submission.DoesNotExist:
             return self.error("Submission doesn't exist")
         if not submission.check_user_permission(request.user, check_share=False):
@@ -273,7 +273,7 @@ class SubmissionExistsAPI(APIView):
         if not request.GET.get("problem_id"):
             return self.error("Parameter error, problem_id is required")
         return self.success(request.user.is_authenticated and
-                            Submission.objects.filter(problem_id=request.GET["problem_id"],
+                            Submission.objects.filter(exam_id=None, problem_id=request.GET["problem_id"],
                                                       user_id=request.user.id).exists())
 
 

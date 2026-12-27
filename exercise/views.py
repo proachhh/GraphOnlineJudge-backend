@@ -21,6 +21,8 @@ from utils.throttling import TokenBucket
 
 from .judge_sync import (create_judge_submission, has_pending_items, prepare_code_answer,
                          refresh_submission_status)
+from .question_rules import (BLANK_PATTERN, EXAM_ONLY_TYPES, _grade_fill_blank, _normalize_fill_blank_rule,
+                             _parse_blank_list, choice_error, multiple_keys)
 from .models import ExerciseAnswer, ExerciseQuestion, ExerciseSet, ExerciseSubmission, QuestionBank
 
 logger = logging.getLogger(__name__)
@@ -82,84 +84,22 @@ def _grade_choice(question, answer):
     return is_correct, (question.score if is_correct else 0)
 
 
-# 填空题：题干中用连续三个及以上的下划线表示一个空
-BLANK_PATTERN = re.compile(r'_{3,}')
-# 填空题判分规则的默认值：按空给分、区分大小写、仅忽略首尾空格
-FILL_BLANK_RULE_DEFAULT = {'per_blank': True, 'ignore_case': False, 'space_mode': 'trim'}
-SPACE_MODES = ('ignore', 'trim', 'strict')
-
-
-def _normalize_fill_blank_rule(rule):
-    """校验填空题判分规则，只保留合法的配置项。"""
-    if not isinstance(rule, dict):
-        return {}
-    out = {}
-    if 'per_blank' in rule:
-        out['per_blank'] = bool(rule['per_blank'])
-    if 'ignore_case' in rule:
-        out['ignore_case'] = bool(rule['ignore_case'])
-    if rule.get('space_mode') in SPACE_MODES:
-        out['space_mode'] = rule['space_mode']
-    return out
-
-
-def _parse_blank_list(value):
-    """把填空题答案解析为字符串数组，兼容数组、JSON 字符串和每行一个空的纯文本。"""
-    if isinstance(value, (list, tuple)):
-        return [str(x) for x in value]
-    text = '' if value is None else str(value).strip()
-    if not text:
-        return []
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        parsed = None
-    if isinstance(parsed, list):
-        return [str(x) for x in parsed]
-    return [line.strip() for line in text.splitlines() if line.strip()]
-
-
-def _grade_fill_blank(question, answer, default_rule=None):
-    """填空题判分，单题规则优先于题集默认规则。返回 (is_correct, score, 每空是否正确)。"""
-    rule = dict(FILL_BLANK_RULE_DEFAULT)
-    rule.update(_normalize_fill_blank_rule(default_rule))
-    rule.update(_normalize_fill_blank_rule(question.grading_rule))
-
-    expected = _parse_blank_list(question.correct_answer)
-    given = _parse_blank_list(answer)
-    total = len(expected)
-    if total == 0:
-        return False, 0, []
-
-    def normalize(text):
-        if rule['space_mode'] == 'ignore':
-            text = re.sub(r'\s+', '', text or '')
-        elif rule['space_mode'] == 'trim':
-            text = (text or '').strip()
-        return text.lower() if rule['ignore_case'] else text
-
-    details = []
-    correct_count = 0
-    for idx, expected_text in enumerate(expected):
-        # 每个空可以有多个可选答案，用 | 分隔
-        alternatives = {normalize(a) for a in str(expected_text).split('|')} - {''}
-        given_text = normalize(given[idx]) if idx < len(given) else ''
-        is_blank_correct = given_text in alternatives
-        correct_count += is_blank_correct
-        details.append({'correct': is_blank_correct})
-
-    if not rule['per_blank']:
-        earned = question.score if correct_count == total else 0
-    else:
-        earned = int(question.score * correct_count / total + 0.5)
-    return correct_count == total, earned, details
-
-
-def _validate_fill_blank_questions(questions):
-    """保存题集前检查题目：填空题的空与答案数量要一致，代码题必须关联题库中的题目。返回错误信息或 None。"""
+def _validate_questions(questions, *, bank=False):
+    """校验保存到日常题集或独立试题库的题目。"""
     for idx, qd in enumerate(questions or []):
         question_type = qd.get('question_type') or 'choice'
-        if question_type == 'fill_blank':
+        if question_type in EXAM_ONLY_TYPES:
+            if not bank:
+                return '多选和判断题目前仅支持班级考试与作业'
+            key = qd.get('correct_answer')
+            if not isinstance(key, str) or not (qd.get('content') or '').strip():
+                return '请填写题干和答案'
+            if question_type == 'multiple_choice':
+                key = multiple_keys(key)
+            error = choice_error(question_type, qd.get('choices'), key)
+            if error:
+                return f'第 {idx + 1} 题，{error}'
+        elif question_type == 'fill_blank':
             blank_count = len(BLANK_PATTERN.findall(qd.get('content') or ''))
             answer_count = len(_parse_blank_list(qd.get('correct_answer')))
             if blank_count == 0:
@@ -778,7 +718,7 @@ def teacher_exercise_set_create(request):
     title = (data.get('title') or '').strip()
     if not title:
         return JsonResponse({'error': 'title is required'}, status=400)
-    error = _validate_fill_blank_questions(data.get('questions'))
+    error = _validate_questions(data.get('questions'))
     if error:
         return JsonResponse({'error': error}, status=400)
 
@@ -812,7 +752,7 @@ def teacher_exercise_set_update(request, set_id):
     if err:
         return err
     if 'questions' in data:
-        error = _validate_fill_blank_questions(data.get('questions'))
+        error = _validate_questions(data.get('questions'))
         if error:
             return JsonResponse({'error': error}, status=400)
 
@@ -1091,7 +1031,7 @@ def teacher_bank_question_create(request):
     data, err = _parse_json_body(request)
     if err:
         return err
-    error = _validate_fill_blank_questions([data])
+    error = _validate_questions([data], bank=True)
     if error:
         return JsonResponse({'error': error}, status=400)
     bank_question = QuestionBank.objects.create(
@@ -1112,7 +1052,7 @@ def teacher_bank_question_bulk_create(request):
     if err:
         return err
     questions = data.get('questions') or []
-    error = _validate_fill_blank_questions(questions)
+    error = _validate_questions(questions, bank=True)
     if error:
         return JsonResponse({'error': error}, status=400)
     bank_questions = [QuestionBank(created_by=request.user,
@@ -1138,10 +1078,12 @@ def teacher_bank_question_update(request, question_id):
     data, err = _parse_json_body(request)
     if err:
         return err
-    error = _validate_fill_blank_questions([data])
+    error = _validate_questions([data], bank=True)
     if error:
         return JsonResponse({'error': error}, status=400)
 
+    if data.get('question_type') in EXAM_ONLY_TYPES and bank_question.exercise_questions.exists():
+        return JsonResponse({'error': '题目已被日常题集引用，请新建多选或判断题'}, status=400)
     fields = _normalize_question_fields(data.get('question_type') or 'choice', data)
     for name, value in {**fields, **_bank_question_meta(data)}.items():
         setattr(bank_question, name, value)
@@ -1501,7 +1443,7 @@ def teacher_code_check(request):
     # 获取该题目所有 AC 的提交
     submissions = list(
         Submission.objects.filter(
-            problem_id=problem.id,
+            exam_id=None, problem_id=problem.id,
             result=JudgeStatus.ACCEPTED
         ).select_related('problem').order_by('user_id', '-create_time')
     )

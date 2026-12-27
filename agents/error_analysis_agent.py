@@ -64,7 +64,7 @@ class ErrorAnalysisAgent(BaseAgent):
         from submission.models import Submission, JudgeStatus
 
         try:
-            submission = Submission.objects.get(id=submission_id)
+            submission = Submission.objects.get(exam_id=None, id=submission_id)
         except Submission.DoesNotExist:
             return {
                 'success': False,
@@ -221,7 +221,7 @@ class ErrorAnalysisAgent(BaseAgent):
     def _get_recent_errors(self, user_id: int, limit: int = 10) -> List[Dict]:
         from submission.models import Submission, JudgeStatus
 
-        submissions = Submission.objects.filter(
+        submissions = Submission.objects.filter(exam_id=None,
             user_id=user_id
         ).exclude(
             result=JudgeStatus.ACCEPTED

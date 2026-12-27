@@ -92,7 +92,7 @@ def analyze_error(request):
     from submission.models import Submission, JudgeStatus
 
     try:
-        submission = Submission.objects.get(id=submission_id)
+        submission = Submission.objects.get(exam_id=None, id=submission_id)
     except Submission.DoesNotExist:
         return JsonResponse({'error': '提交记录不存在'}, status=404)
 
@@ -170,7 +170,7 @@ def analyze_error_stream(request):
     from submission.models import Submission, JudgeStatus
 
     try:
-        submission = Submission.objects.get(id=submission_id)
+        submission = Submission.objects.get(exam_id=None, id=submission_id)
     except Submission.DoesNotExist:
         return JsonResponse({'error': '提交记录不存在'}, status=404)
 
@@ -348,11 +348,11 @@ def learning_advice(request):
 
         username = request.user.username
 
-        total_sub = Submission.objects.filter(user_id=request.user.id).count()
-        total_ac = Submission.objects.filter(user_id=request.user.id, result=JudgeStatus.ACCEPTED).count()
+        total_sub = Submission.objects.filter(exam_id=None, user_id=request.user.id).count()
+        total_ac = Submission.objects.filter(exam_id=None, user_id=request.user.id, result=JudgeStatus.ACCEPTED).count()
         accuracy = round(total_ac / total_sub * 100, 1) if total_sub else 0
 
-        recent_subs = list(Submission.objects.filter(
+        recent_subs = list(Submission.objects.filter(exam_id=None,
             user_id=request.user.id
         ).order_by('-create_time')[:10].values(
             'problem__title', 'problem__difficulty', 'result', 'create_time'
@@ -446,11 +446,11 @@ def learning_advice_stream(request):
         from utils.neo4j_client import neo4j_client
 
         username = request.user.username
-        total_sub = Submission.objects.filter(user_id=request.user.id).count()
-        total_ac = Submission.objects.filter(user_id=request.user.id, result=JudgeStatus.ACCEPTED).count()
+        total_sub = Submission.objects.filter(exam_id=None, user_id=request.user.id).count()
+        total_ac = Submission.objects.filter(exam_id=None, user_id=request.user.id, result=JudgeStatus.ACCEPTED).count()
         accuracy = round(total_ac / total_sub * 100, 1) if total_sub else 0
 
-        recent_subs = list(Submission.objects.filter(
+        recent_subs = list(Submission.objects.filter(exam_id=None,
             user_id=request.user.id
         ).order_by('-create_time')[:10].values(
             'problem__title', 'problem__difficulty', 'result', 'create_time'
@@ -540,7 +540,7 @@ def code_review(request):
     from submission.models import Submission
 
     try:
-        submission = Submission.objects.get(id=submission_id)
+        submission = Submission.objects.get(exam_id=None, id=submission_id)
     except Submission.DoesNotExist:
         return JsonResponse({'error': '提交记录不存在'}, status=404)
 
@@ -595,7 +595,7 @@ def code_review_stream(request):
     from submission.models import Submission
 
     try:
-        submission = Submission.objects.get(id=submission_id)
+        submission = Submission.objects.get(exam_id=None, id=submission_id)
     except Submission.DoesNotExist:
         return JsonResponse({'error': '提交记录不存在'}, status=404)
 
@@ -686,7 +686,7 @@ def code_review_structured(request):
     from submission.models import Submission
 
     try:
-        submission = Submission.objects.get(id=submission_id)
+        submission = Submission.objects.get(exam_id=None, id=submission_id)
     except Submission.DoesNotExist:
         return JsonResponse({'error': '提交记录不存在'}, status=404)
 

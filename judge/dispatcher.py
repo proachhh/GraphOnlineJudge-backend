@@ -108,6 +108,11 @@ class JudgeDispatcher(DispatcherBase):
             self.contest = self.problem.contest
         else:
             self.problem = Problem.objects.get(id=problem_id)
+            if self.submission.exam_id and hasattr(self.submission.exam, "plan"):
+                snapshot = self.submission.exam.snapshots.get(problem_id=problem_id)
+                # 仅覆盖当前判题任务内存中的参数，不回写题库。
+                for name, value in snapshot.judge_config.items():
+                    setattr(self.problem, name, value)
 
     def _compute_statistic_info(self, resp_data):
         # 用时和内存占用保存为多个测试点中最长的那个
@@ -204,7 +209,7 @@ class JudgeDispatcher(DispatcherBase):
             with transaction.atomic():
                 self.update_contest_problem_status()
                 self.update_contest_rank()
-        else:
+        elif not self.submission.exam_id:
             if self.last_result:
                 self.update_problem_status_rejudge()
             else:
@@ -216,6 +221,8 @@ class JudgeDispatcher(DispatcherBase):
 
     def sync_exercise_answers(self):
         """题集里的代码题作答在等待这次判题结果，判题结束后回写。"""
+        if self.submission.exam_id:
+            return
         from exercise.judge_sync import sync_exercise_answers
         sync_exercise_answers(self.submission.id)
 

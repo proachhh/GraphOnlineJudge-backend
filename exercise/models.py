@@ -37,8 +37,8 @@ class ExerciseSet(models.Model):
 
 
 class QuestionBank(models.Model):
-    """试题库中的题目（选择题 / 填空题 / 简答题），可以被多个题集引用"""
-    # choice / fill_blank / short_answer
+    """题集和考试共用的试题库。多选、判断仅用于考试和班级作业。"""
+    # choice / multiple_choice / true_false / fill_blank / short_answer
     question_type = models.TextField(default='choice')
     content = RichTextField()
     # for choice questions: [{"key": "A", "text": "..."}]

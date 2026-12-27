@@ -5,7 +5,7 @@ from submission.tasks import sync_submission_to_neo4j
 
 @receiver(post_save, sender=Submission)
 def submission_post_save(sender, instance, created, **kwargs):
-    if created:
+    if created and not instance.exam_id:
         sync_submission_to_neo4j.send(str(instance.id))
         from knowledge_graph.tasks import update_user_mastery
         update_user_mastery.send(instance.user_id)

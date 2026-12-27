@@ -232,12 +232,12 @@ def _get_hot_recommendations(user, limit: int = 20) -> List[Dict]:
     from submission.models import Submission, JudgeStatus
     from problem.models import ProblemTag, Problem
 
-    done_ids = Submission.objects.filter(user_id=user.id).values_list('problem_id', flat=True).distinct()
+    done_ids = Submission.objects.filter(exam_id=None, user_id=user.id).values_list('problem_id', flat=True).distinct()
     problems = Problem.objects.exclude(id__in=done_ids).order_by('-accepted_number')[:limit]
     recs = []
     for p in problems:
         user_tags = ProblemTag.objects.filter(
-            problem__submission__user_id=user.id,
+            problem__submission__exam_id=None, problem__submission__user_id=user.id,
             problem__submission__result=JudgeStatus.ACCEPTED
         ).distinct()
         common_tags = list(p.tags.filter(id__in=user_tags).values_list('name', flat=True))

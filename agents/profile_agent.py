@@ -315,19 +315,19 @@ class ProfileAgent(BaseAgent):
             from problem.models import ProblemTag
             from django.db.models import Count, Q
 
-            total = Submission.objects.filter(user_id=user_id).count()
-            ac_count = Submission.objects.filter(
+            total = Submission.objects.filter(exam_id=None, user_id=user_id).count()
+            ac_count = Submission.objects.filter(exam_id=None,
                 user_id=user_id, result=JudgeStatus.ACCEPTED
             ).count()
             accuracy = round(ac_count / total * 100, 1) if total > 0 else 0
 
             tag_stats = ProblemTag.objects.filter(
-                problem__submission__user_id=user_id
+                problem__submission__exam_id=None, problem__submission__user_id=user_id
             ).annotate(
                 total=Count('problem__submission',
-                            filter=Q(problem__submission__user_id=user_id)),
+                            filter=Q(problem__submission__exam_id=None, problem__submission__user_id=user_id)),
                 ac=Count('problem__submission',
-                          filter=Q(problem__submission__user_id=user_id) &
+                          filter=Q(problem__submission__exam_id=None, problem__submission__user_id=user_id) &
                                   Q(problem__submission__result=JudgeStatus.ACCEPTED))
             ).filter(total__gt=2).order_by('-total')[:10]
 

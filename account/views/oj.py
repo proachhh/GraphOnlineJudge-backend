@@ -12,6 +12,7 @@ from django.views.decorators.csrf import ensure_csrf_cookie, csrf_exempt
 from otpauth import OtpAuth
 
 from problem.models import Problem
+from school.access import school_enabled
 from utils.constants import ContestRuleType
 from options.options import SysOptions
 from utils.api import APIView, validate_serializer, CSRFExemptAPIView
@@ -48,7 +49,10 @@ class UserProfileAPI(APIView):
                 show_real_name = True
         except User.DoesNotExist:
             return self.error("用户不存在")
-        return self.success(UserProfileSerializer(user.userprofile, show_real_name=show_real_name).data)
+        data = UserProfileSerializer(user.userprofile, show_real_name=show_real_name).data
+        if not username:
+            data["school_enabled"] = school_enabled(request.user)
+        return self.success(data)
 
     @validate_serializer(EditUserProfileSerializer)
     @login_required
@@ -58,7 +62,9 @@ class UserProfileAPI(APIView):
         for k, v in data.items():
             setattr(user_profile, k, v)
         user_profile.save()
-        return self.success(UserProfileSerializer(user_profile, show_real_name=True).data)
+        data = UserProfileSerializer(user_profile, show_real_name=True).data
+        data["school_enabled"] = school_enabled(request.user)
+        return self.success(data)
 
 
 class AvatarUploadAPI(APIView):

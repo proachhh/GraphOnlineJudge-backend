@@ -404,6 +404,8 @@ class ProblemAPI(ProblemBase):
         except Problem.DoesNotExist:
             return self.error("Problem does not exists")
         ensure_created_by(problem, request.user)
+        if problem.examquestionsnapshot_set.exists():
+            return self.error("该题已用于已发布的考试，请设为不可见以保留试卷和历史成绩")
         # d = os.path.join(settings.TEST_CASE_DIR, problem.test_case_id)
         # if os.path.isdir(d):
         #     shutil.rmtree(d, ignore_errors=True)

@@ -90,7 +90,7 @@ class Command(BaseCommand):
 
         # 5. 导入提交记录 (限制数量避免内存压力)
         self.stdout.write('导入提交记录 (最近50000条)...')
-        submissions = Submission.objects.order_by('-create_time')[:50000]
+        submissions = Submission.objects.filter(exam_id=None).order_by('-create_time')[:50000]
         sub_count = 0
         for sub in submissions:
             client.run_query(

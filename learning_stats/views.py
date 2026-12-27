@@ -16,20 +16,20 @@ logger = logging.getLogger(__name__)
 @login_required
 def learning_stats(request):
     user = request.user
-    total_submissions = Submission.objects.filter(user_id=user.id).count()
-    total_ac = Submission.objects.filter(user_id=user.id, result=JudgeStatus.ACCEPTED).count()
+    total_submissions = Submission.objects.filter(exam_id=None, user_id=user.id).count()
+    total_ac = Submission.objects.filter(exam_id=None, user_id=user.id, result=JudgeStatus.ACCEPTED).count()
     accuracy = round(total_ac / total_submissions * 100, 1) if total_submissions else 0
 
     tag_stats = []
-    user_problem_ids = Submission.objects.filter(
+    user_problem_ids = Submission.objects.filter(exam_id=None,
         user_id=user.id
     ).values_list('problem_id', flat=True).distinct()
 
     tags_with_data = ProblemTag.objects.filter(problem__id__in=user_problem_ids).annotate(
-        total=Count('problem__submission', filter=Q(problem__submission__user_id=user.id)),
+        total=Count('problem__submission', filter=Q(problem__submission__user_id=user.id, problem__submission__exam_id=None)),
         ac=Count(
             'problem__submission',
-            filter=Q(problem__submission__user_id=user.id) &
+            filter=Q(problem__submission__user_id=user.id, problem__submission__exam_id=None) &
             Q(problem__submission__result=JudgeStatus.ACCEPTED)
         )
     ).filter(total__gt=0).order_by('-total')[:8]
@@ -49,7 +49,7 @@ def learning_stats(request):
 
     from django.db.models.functions import Lower
     lang_stats = []
-    raw_lang_groups = Submission.objects.filter(user_id=user.id).values('language').annotate(
+    raw_lang_groups = Submission.objects.filter(exam_id=None, user_id=user.id).values('language').annotate(
         total=Count('id'),
         ac=Count('id', filter=Q(result=JudgeStatus.ACCEPTED))
     )
@@ -103,14 +103,14 @@ def learning_stats(request):
 
 
 def get_beat_percent(user):
-    user_stats = Submission.objects.filter(user_id=user.id).aggregate(
+    user_stats = Submission.objects.filter(exam_id=None, user_id=user.id).aggregate(
         total_sub=Count('id'),
         total_ac=Count('id', filter=Q(result=JudgeStatus.ACCEPTED))
     )
     if user_stats['total_sub'] == 0:
         return 0.0
     user_accuracy = user_stats['total_ac'] / user_stats['total_sub'] * 100
-    all_users_stats = Submission.objects.values('user_id').annotate(
+    all_users_stats = Submission.objects.filter(exam_id=None).values('user_id').annotate(
         total_sub=Count('id'),
         total_ac=Count('id', filter=Q(result=JudgeStatus.ACCEPTED))
     ).filter(total_sub__gt=0).annotate(
@@ -129,7 +129,7 @@ def learning_trend(request):
     days = int(request.GET.get('days', 7))
     end_date = timezone.now().date()
     start_date = end_date - timedelta(days=days - 1)
-    submissions = Submission.objects.filter(
+    submissions = Submission.objects.filter(exam_id=None,
         user_id=request.user.id,
         create_time__date__gte=start_date,
         create_time__date__lte=end_date

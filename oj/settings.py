@@ -28,6 +28,11 @@ with open(os.path.join(DATA_DIR, "config", "secret.key"), "r") as f:
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# 本地容器也使用 production 镜像，可用挂载目录内的标记单独启用。显式环境变量优先。
+school_default = not production_env or os.path.isfile(os.path.join(DATA_DIR, "config", "school.enabled"))
+SCHOOL_ENABLED = get_env("OJ_SCHOOL_ENABLED", "1" if school_default else "0") == "1"
+SCHOOL_PILOT_USERS = {uid.strip() for uid in get_env("OJ_SCHOOL_PILOT_USERS").split(",") if uid.strip()}
+
 # Applications
 VENDOR_APPS = [
     'django.contrib.auth',
@@ -74,6 +79,7 @@ MIDDLEWARE = (
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'account.middleware.APITokenAuthMiddleware',
+    'school.access.ExamAIMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'django.middleware.security.SecurityMiddleware',

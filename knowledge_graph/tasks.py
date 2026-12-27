@@ -223,7 +223,7 @@ def update_user_mastery(user_id):
     from submission.models import Submission
 
     try:
-        submissions = Submission.objects.select_related('problem').filter(
+        submissions = Submission.objects.select_related('problem').filter(exam_id=None,
             user_id=user_id
         )
     except Exception as e:
