@@ -296,6 +296,21 @@ def exercise_set_list(request):
     return JsonResponse({'data': data})
 
 
+def _set_metadata(s):
+    return {
+        'id': s.id,
+        'title': s.title,
+        'description': s.description,
+        'topic': s.topic,
+        'difficulty': s.difficulty,
+        'time_limit': s.time_limit,
+        'max_attempts': s.max_attempts,
+        'show_score': s.show_score,
+        'show_ranking': s.show_ranking,
+        'create_time': s.create_time,
+    }
+
+
 @csrf_exempt
 @login_required
 def exercise_set_detail(request, set_id):
@@ -307,16 +322,7 @@ def exercise_set_detail(request, set_id):
         return JsonResponse({'error': '试题集不存在'}, status=404)
     questions = s.questions.select_related('problem', 'problem__created_by').order_by('order', 'id')
     return JsonResponse({
-        'id': s.id,
-        'title': s.title,
-        'description': s.description,
-        'topic': s.topic,
-        'difficulty': s.difficulty,
-        'time_limit': s.time_limit,
-        'max_attempts': s.max_attempts,
-        'show_score': s.show_score,
-        'show_ranking': s.show_ranking,
-        'create_time': s.create_time,
+        **_set_metadata(s),
         'questions': [_serialize_question(q, include_problem=True) for q in questions],
     })
 
@@ -357,6 +363,7 @@ def exercise_start(request, set_id):
         'time_limit': s.time_limit,
         'max_attempts': s.max_attempts,
         'completed_count': completed_count,
+        'exercise_set': _set_metadata(s),
         'questions': [_serialize_question(q, include_problem=True) for q in questions],
     })
 
