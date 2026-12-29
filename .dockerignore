@@ -2,3 +2,8 @@ venv
 .idea
 .git
 .DS_Store
+
+# Local HTTP sessions and environment overrides
+**/cookies*.txt
+**/.env
+**/.env.*
