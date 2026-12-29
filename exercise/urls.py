@@ -1,8 +1,10 @@
 from django.urls import re_path
 
-from . import views
+from . import practice, views
 
 urlpatterns = [
+    re_path(r'^practice/?$', practice.practice, name='practice_index'),
+    re_path(r'^practice/mark/?$', practice.mark, name='practice_mark'),
     # Student - ExerciseSet
     re_path(r'^topics/?$', views.exercise_topics, name='exercise_topics'),
     re_path(r'^sets/?$', views.exercise_set_list, name='exercise_set_list'),

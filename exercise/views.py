@@ -5,7 +5,7 @@ import re
 import difflib
 
 from django.db import transaction
-from django.db.models import Avg, Count, Q
+from django.db.models import Avg, Count, Max, Q
 from django.http import JsonResponse, StreamingHttpResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -273,9 +273,13 @@ def exercise_set_list(request):
         submission_count=Count('submissions', distinct=True),
     ).order_by('-create_time')
 
-    submitted_ids = set(
-        ExerciseSubmission.objects.filter(user=request.user).values_list('exercise_set_id', flat=True)
-    )
+    latest = dict(ExerciseSubmission.objects.filter(user=request.user).exclude(status='in_progress')
+                  .order_by().values('exercise_set_id').annotate(last=Max('id')).values_list('exercise_set_id', 'last'))
+
+    wrong_counts = dict(ExerciseAnswer.objects.filter(
+        submission_id__in=latest.values(), submission__status='graded',
+        submission__exercise_set__show_score=True, is_correct=False,
+    ).order_by().values('submission_id').annotate(n=Count('id')).values_list('submission_id', 'n'))
 
     data = []
     for s in qs:
@@ -291,7 +295,9 @@ def exercise_set_list(request):
             'max_attempts': s.max_attempts,
             'show_score': s.show_score,
             'show_ranking': s.show_ranking,
-            'has_submitted': s.id in submitted_ids,
+            'has_submitted': s.id in latest,
+            'latest_submission_id': latest.get(s.id),
+            'wrong_count': wrong_counts.get(latest.get(s.id), 0),
         })
     return JsonResponse({'data': data})
 
@@ -370,6 +376,7 @@ def exercise_start(request, set_id):
 
 @csrf_exempt
 @login_required
+@transaction.atomic
 def exercise_submit(request, set_id):
     if request.method != 'POST':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
@@ -381,7 +388,23 @@ def exercise_submit(request, set_id):
     data, err = _parse_json_body(request)
     if err:
         return err
+    if not isinstance(data, dict):
+        return JsonResponse({'error': 'Invalid request'}, status=400)
     answers = data.get('answers') or []
+    if (not isinstance(answers, list) or any(not isinstance(a, dict) or type(a.get('question_id')) is not int
+                                             for a in answers) or
+            len({a['question_id'] for a in answers}) != len(answers)):
+        return JsonResponse({'error': '无效或重复的题目'}, status=400)
+    # Mobile submits the exact attempt returned by start. A lost response must not consume another attempt.
+    attempt = data.get('submission_id')
+    if attempt is not None:
+        if type(attempt) is not int:
+            return JsonResponse({'error': 'Invalid submission'}, status=400)
+        sub = ExerciseSubmission.objects.select_for_update().filter(pk=attempt, exercise_set=s, user=request.user).first()
+        if not sub:
+            return JsonResponse({'error': '作答记录不存在'}, status=404)
+        if sub.status != 'in_progress':
+            return JsonResponse({'submission_id': sub.id, 'status': sub.status})
     # 代码题先整体校验，避免提交到一半才发现有题不合法
     prepared = {}
     for item in answers:
@@ -401,10 +424,10 @@ def exercise_submit(request, set_id):
         if not can_consume:
             return JsonResponse({'error': f'提交过于频繁，请 {int(wait)} 秒后再试'}, status=403)
 
-    # Prefer an in_progress submission; otherwise create a new one
-    sub = ExerciseSubmission.objects.filter(
-        exercise_set=s, user=request.user, status='in_progress'
-    ).first()
+    if attempt is None:
+        sub = ExerciseSubmission.objects.select_for_update().filter(
+            exercise_set=s, user=request.user, status='in_progress'
+        ).first()
     if sub is None:
         # Safety check: enforce max_attempts when creating a new submission
         completed_count = ExerciseSubmission.objects.filter(
@@ -487,6 +510,8 @@ def exercise_report(request, sub_id):
     except ExerciseSubmission.DoesNotExist:
         return JsonResponse({'error': '作答记录不存在'}, status=404)
 
+    if sub.status == 'in_progress':
+        return JsonResponse({'error': '请先交卷'}, status=403)
     answers = {a.question_id: a for a in sub.answers.select_related('question', 'question__problem')}
     questions = sub.exercise_set.questions.select_related('problem').order_by('order', 'id')
     show_score = sub.exercise_set.show_score
@@ -575,6 +600,8 @@ def exercise_grade_stream(request, sub_id):
     except ExerciseSubmission.DoesNotExist:
         return JsonResponse({'error': '作答记录不存在'}, status=404)
 
+    if sub.status == 'in_progress':
+        return JsonResponse({'error': '请先交卷'}, status=403)
     topic = sub.exercise_set.topic
     # 交给判题机的代码题不参与 AI 批改
     pending = list(

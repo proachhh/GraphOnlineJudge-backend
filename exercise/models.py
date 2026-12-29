@@ -122,3 +122,14 @@ class ExerciseAnswer(models.Model):
         unique_together = (("submission", "question"),)
 
 
+
+
+class PracticeMark(models.Model):
+    """Personal notes on public practice problems, independent of judged results."""
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    problem = models.ForeignKey(Problem, on_delete=models.CASCADE)
+    favorite = models.BooleanField(default=False)
+    mastered = models.BooleanField(default=False)
+
+    class Meta:
+        unique_together = (("user", "problem"),)
