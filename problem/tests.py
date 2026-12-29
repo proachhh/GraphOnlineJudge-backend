@@ -19,7 +19,7 @@ from .utils import parse_problem_template
 
 DEFAULT_PROBLEM_DATA = {"_id": "A-110", "title": "test", "description": "<p>test</p>", "input_description": "test",
                         "output_description": "test", "time_limit": 1000, "memory_limit": 256, "difficulty": "Low",
-                        "visible": True, "tags": ["test"], "languages": ["C", "C++", "Java", "Python2"], "template": {},
+                        "visible": True, "tags": ["test"], "languages": ["C", "C++", "Java", "Python3"], "template": {},
                         "samples": [{"input": "test", "output": "test"}], "spj": False, "spj_language": "C",
                         "spj_code": "", "spj_compile_ok": True, "test_case_id": "499b26290cc7994e0b497212e842ea85",
                         "test_case_score": [{"output_name": "1.out", "input_name": "1.in", "output_size": 0,
@@ -83,7 +83,7 @@ class TestCaseUploadAPITest(APITestCase):
     def test_filter_file_name(self):
         self.assertEqual(self.api.filter_name_list(["1.in", "1.out", "2.in", ".DS_Store"], spj=False),
                          ["1.in", "1.out"])
-        self.assertEqual(self.api.filter_name_list(["2.in", "2.out"], spj=False), [])
+        self.assertEqual(self.api.filter_name_list(["2.in", "2.out"], spj=False), ["2.in", "2.out"])
 
         # test .res support: .res should be recognized as output file
         self.assertEqual(self.api.filter_name_list(["1.in", "1.res", "2.in", "2.out"], spj=False),
@@ -94,7 +94,7 @@ class TestCaseUploadAPITest(APITestCase):
                          ["1.in", "1.res"])
 
         self.assertEqual(self.api.filter_name_list(["1.in", "1.out", "2.in"], spj=True), ["1.in", "2.in"])
-        self.assertEqual(self.api.filter_name_list(["2.in", "3.in"], spj=True), [])
+        self.assertEqual(self.api.filter_name_list(["2.in", "3.in"], spj=True), ["2.in", "3.in"])
 
     def make_test_case_zip(self):
         base_dir = os.path.join("/tmp", "test_case")
@@ -196,9 +196,19 @@ class ProblemAPITest(ProblemCreateTestBase):
         resp = self.client.get(f"{self.url}?limit=10")
         self.assertSuccess(resp)
 
-    def get_one_problem(self):
-        resp = self.client.get(self.url + "?id=" + self.problem._id)
+    def test_mixed_display_ids_and_unknown_problem(self):
+        for display in ("10", "2", "3000000000", "9" * 80):
+            self.add_problem(dict(DEFAULT_PROBLEM_DATA, _id=display), self.problem.created_by)
+        resp = self.client.get(self.url, {"limit": 10})
         self.assertSuccess(resp)
+        ids = [p["_id"] for p in resp.data["data"]["results"]]
+        self.assertEqual(ids[:3], ["2", "10", "3000000000"])
+        self.assertIn("A-110", ids)
+        self.assertIn("9" * 80, ids)
+        for display in ("unknown-id", "1" * 100):
+            response = self.client.get(self.url, {"problem_id": display})
+            self.assertEqual(response.data["data"], "Problem does not exist")
+        self.assertSuccess(self.client.get(self.url, {"problem_id": self.problem._id}))
 
 
 class ContestProblemAdminTest(APITestCase):

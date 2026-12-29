@@ -11,8 +11,8 @@ logger = logging.getLogger(__name__)
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q, IntegerField, Value
-from django.db.models.functions import Cast, NullIf
+from django.db.models import Q
+from ..ordering import by_display_id
 from django.http import StreamingHttpResponse, FileResponse
 
 from account.decorators import problem_permission_required, ensure_created_by
@@ -330,13 +330,11 @@ class ProblemAPI(ProblemBase):
                 return self.error("Problem does not exist")
 
         sort = request.GET.get("sort", "id")
-        problems = Problem.objects.filter(contest_id__isnull=True).annotate(
-            _id_int=Cast(NullIf("_id", Value("")), IntegerField())
-        )
+        problems = Problem.objects.filter(contest_id__isnull=True)
         if sort == "create_time":
             problems = problems.order_by("-create_time")
         else:
-            problems = problems.order_by("_id_int")
+            problems = by_display_id(problems)
         if rule_type:
             if rule_type not in ProblemRuleType.choices():
                 return self.error("Invalid rule_type")
@@ -475,13 +473,11 @@ class ContestProblemAPI(ProblemBase):
         except Contest.DoesNotExist:
             return self.error("Contest does not exist")
         sort = request.GET.get("sort", "id")
-        problems = Problem.objects.filter(contest=contest).annotate(
-            _id_int=Cast(NullIf("_id", Value("")), IntegerField())
-        )
+        problems = Problem.objects.filter(contest=contest)
         if sort == "create_time":
             problems = problems.order_by("-create_time")
         else:
-            problems = problems.order_by("_id_int")
+            problems = by_display_id(problems)
         if user.is_admin():
             problems = problems.filter(contest__created_by=user)
         keyword = request.GET.get("keyword")

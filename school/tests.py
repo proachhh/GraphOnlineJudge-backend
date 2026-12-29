@@ -204,7 +204,15 @@ class ClassFlowTests(TestCase):
         self.assertTrue(group["is_manager"])
         self.assertFalse(group["is_owner"])
         self.assertEqual(group["id"], self.a.pk)
-        self.assertEqual(len(self.call(admin)), Class.objects.count())
+        self.assertEqual(self.call(admin), [])
+        self.assertEqual(group["management"], "authorized")
+        self.assertEqual(self.call(self.teacher)[0]["management"], "created")
+        for privileged in (admin, root):
+            visible = self.call(privileged, scope="all")
+            self.assertEqual(len(visible), Class.objects.count())
+            self.assertTrue(all(row["management"] == "admin" for row in visible))
+        for restricted in (self.alice, self.teacher, self.other):
+            self.call(restricted, scope="all", fail=True)
         self.call(self.other, "class/detail", "delete", id=self.a.pk, fail=True)
         self.call(self.other, "class/detail", "put", id=self.a.pk, reset_invite_code=True, fail=True)
         m = self.join(self.alice, self.a)

@@ -1,6 +1,6 @@
 import random
-from django.db.models import Q, Count, IntegerField, Value
-from django.db.models.functions import Cast, NullIf
+from django.db.models import Count, Q
+from ..ordering import by_display_id
 from utils.api import APIView
 from account.decorators import check_contest_permission
 from ..models import ProblemTag, Problem, ProblemRuleType
@@ -54,6 +54,8 @@ class ProblemAPI(APIView):
                 problem = Problem.objects.select_related("created_by") \
                     .filter(_id=problem_id, contest_id__isnull=True, visible=True).first()
                 if not problem:
+                    if not problem_id.isascii() or not problem_id.isdigit() or len(problem_id) > 18:
+                        return self.error("Problem does not exist")
                     problem = Problem.objects.select_related("created_by") \
                         .get(id=problem_id, contest_id__isnull=True, visible=True)
                 problem_data = ProblemSerializer(problem).data
@@ -81,10 +83,7 @@ class ProblemAPI(APIView):
         difficulty = request.GET.get("difficulty")
         if difficulty:
             problems = problems.filter(difficulty=difficulty)
-        # 按 display ID (_id) 数值升序排列
-        problems = problems.annotate(
-            _id_int=Cast(NullIf("_id", Value("")), IntegerField())
-        ).order_by('_id_int')
+        problems = by_display_id(problems)
         # 根据profile 为做过的题目添加标记
         data = self.paginate_data(request, problems, ProblemSerializer)
         self._add_problem_status(request, data)

@@ -422,7 +422,7 @@ class UserChangePasswordAPITest(APITestCase):
 
     def test_login_required(self):
         response = self.client.post(self.url, data=self.data)
-        self.assertEqual(response.data, {"error": "permission-denied", "data": "Please login first"})
+        self.assertEqual(response.data, {"error": "login-required", "data": "请先登录"})
 
     def test_valid_ola_password(self):
         self.assertTrue(self.client.login(username=self.username, password=self.old_password))
@@ -443,7 +443,7 @@ class UserChangePasswordAPITest(APITestCase):
         self.assertTrue(self.client.login(username=self.username, password=self.old_password))
         self.data["tfa_code"] = rand_str(6)
         resp = self.client.post(self.url, data=self.data)
-        self.assertEqual(resp.data, {"error": "error", "data": "Invalid two factor verification code"})
+        self.assertEqual(resp.data, {"error": "error", "data": "两步验证码错误"})
 
         self.data["tfa_code"] = self._get_tfa_code()
         resp = self.client.post(self.url, data=self.data)

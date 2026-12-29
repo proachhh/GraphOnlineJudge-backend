@@ -11,7 +11,10 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
 from aiChat.utils import ask_ai_stream
-from account.models import User
+from account.models import AdminType, User
+from school.access import school_enabled
+from school.grants import managed_classes
+from school.models import ClassMember
 from options.options import SysOptions
 from problem.models import Problem
 from problem.serializers import ProblemSerializer
@@ -241,6 +244,23 @@ def _stream_response(generator):
     response['Cache-Control'] = 'no-cache'
     response['X-Accel-Buffering'] = 'no'
     return response
+
+
+def _students_for(user):
+    """教师仅可查看有效管理班级的在读学生。同一账号跨班只计一次。"""
+    students = User.objects.filter(is_disabled=False, admin_type=AdminType.REGULAR_USER)
+    if user.is_admin_role():
+        return students
+    if not school_enabled(user):
+        return students.none()
+    members = ClassMember.objects.filter(
+        class_field__in=managed_classes(user).filter(status="active"), status="active", role="student")
+    return students.filter(pk__in=members.values("user_id"))
+
+
+def _teacher_submissions(user):
+    qs = ExerciseSubmission.objects.filter(user__in=_students_for(user))
+    return qs if user.is_admin_role() else qs.filter(exercise_set__created_by=user)
 
 
 def _get_owned_set(user, set_id):
@@ -669,7 +689,7 @@ def teacher_exercise_set_list(request):
         qs = qs.filter(topic=topic)
     qs = qs.annotate(
         question_count=Count('questions', distinct=True),
-        submission_count=Count('submissions', distinct=True),
+        submission_count=Count('submissions', filter=Q(submissions__user__in=_students_for(request.user)), distinct=True),
     ).order_by('-create_time')
 
     data = []
@@ -973,7 +993,7 @@ def teacher_exercise_submissions(request, set_id):
     s = _get_owned_set(request.user, set_id)
     if s is None:
         return JsonResponse({'error': '试题集不存在'}, status=404)
-    subs = s.submissions.select_related('user').order_by('-create_time')
+    subs = _teacher_submissions(request.user).filter(exercise_set=s).select_related('user').order_by('-create_time')
     data = []
     for sub in subs:
         data.append({
@@ -1147,25 +1167,40 @@ def teacher_bank_question_delete(request, question_id):
 def teacher_student_list(request):
     if request.method != 'GET':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
-    from account.models import AdminType
-    # 包含所有非超管用户（普通用户+教师），以及所有有提交记录的用户
-    students = User.objects.filter(
-        is_disabled=False
-    ).exclude(
-        admin_type=AdminType.SUPER_ADMIN
-    ).annotate(
-        exercise_count=Count('exercise_submissions', distinct=True),
+    user = request.user
+    groups = managed_classes(user).filter(status="active")
+    if not school_enabled(user):
+        groups = groups.none()
+    classes = list(groups.order_by("-create_time", "-pk").values("id", "name", "semester"))
+    students = _students_for(user)
+    class_id = request.GET.get("class_id")
+    roster = {}
+    if class_id is not None:
+        selected = next((c for c in classes if str(c["id"]) == class_id), None)
+        if not selected:
+            return JsonResponse({"error": "班级不存在或无权访问"}, status=404)
+        members = ClassMember.objects.filter(class_field_id=selected["id"], status="active", role="student")
+        roster = {m["user_id"]: m for m in members.values("user_id", "real_name", "student_id")}
+        students = students.filter(pk__in=roster)
+
+    scope = Q(exercise_submissions__in=_teacher_submissions(user))
+    students = students.annotate(
+        exercise_count=Count('exercise_submissions', filter=scope),
+        avg_score=Avg('exercise_submissions__total_score', filter=scope & Q(exercise_submissions__status='graded')),
     ).order_by('username')
 
     data = []
     for u in students:
-        data.append({
+        row = {
             'id': u.id,
             'username': u.username,
-            'email': u.email,
+            'avg_score': round(u.avg_score, 1) if u.avg_score is not None else None,
             'exercise_count': u.exercise_count,
-        })
-    return JsonResponse({'data': data})
+        }
+        if class_id is not None:
+            row.update(real_name=roster[u.pk]["real_name"], student_id=roster[u.pk]["student_id"])
+        data.append(row)
+    return JsonResponse({'data': data, 'classes': classes})
 
 
 @csrf_exempt
@@ -1174,11 +1209,11 @@ def teacher_student_report(request, user_id):
     if request.method != 'GET':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
     try:
-        student = User.objects.get(id=user_id)
+        student = _students_for(request.user).get(id=user_id)
     except User.DoesNotExist:
         return JsonResponse({'error': '学生不存在'}, status=404)
 
-    exercise_subs = list(ExerciseSubmission.objects.filter(user=student).select_related(
+    exercise_subs = list(_teacher_submissions(request.user).filter(user=student).select_related(
         'exercise_set'
     ).order_by('-create_time'))
 
@@ -1189,7 +1224,6 @@ def teacher_student_report(request, user_id):
         'student': {
             'id': student.id,
             'username': student.username,
-            'email': student.email,
         },
         'exercise_count': len(exercise_subs),
         'avg_score': avg_score,
@@ -1215,11 +1249,11 @@ def teacher_student_ai_analysis(request, user_id):
     if request.method != 'POST':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
     try:
-        student = User.objects.get(id=user_id)
+        student = _students_for(request.user).get(id=user_id)
     except User.DoesNotExist:
         return JsonResponse({'error': '学生不存在'}, status=404)
 
-    exercise_subs = list(ExerciseSubmission.objects.filter(user=student).select_related(
+    exercise_subs = list(_teacher_submissions(request.user).filter(user=student).select_related(
         'exercise_set'
     ).order_by('-create_time'))
     scores = [s.total_score or 0 for s in exercise_subs if s.status == 'graded']
@@ -1297,140 +1331,6 @@ def teacher_topic_list(request):
     return JsonResponse({'topics': topics})
 
 
-@csrf_exempt
-@teacher_required
-def teacher_stats(request):
-    """教师端学情统计聚合接口：汇总指标 + 分布 + 趋势 + Top 学生"""
-    if request.method != 'GET':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-    from account.models import AdminType
-    from datetime import timedelta
-
-    now = timezone.now()
-    fourteen_days_ago = now - timedelta(days=13)
-
-    # ---- 基础范围：仅统计本教师可见数据（admin 可见全部） ----
-    set_qs = ExerciseSet.objects.all()
-    if not request.user.is_admin_role():
-        set_qs = set_qs.filter(created_by=request.user)
-
-    exercise_subs = ExerciseSubmission.objects.filter(exercise_set__in=set_qs)
-    graded_exercise = exercise_subs.filter(status='graded')
-
-    # ---- 汇总指标 ----
-    total_students = User.objects.filter(is_disabled=False).exclude(
-        admin_type=AdminType.SUPER_ADMIN
-    ).count()
-    total_sets = set_qs.count()
-    published_sets = set_qs.filter(is_published=True).count()
-    total_submissions = exercise_subs.count()
-    graded_submissions = graded_exercise.count()
-
-    all_scores = [s or 0 for s in graded_exercise.values_list('total_score', flat=True)]
-    avg_score = round(sum(all_scores) / len(all_scores), 1) if all_scores else 0
-    pass_count = sum(1 for s in all_scores if s >= 60)
-    pass_rate = round(pass_count / len(all_scores) * 100, 1) if all_scores else 0
-
-    summary = {
-        'total_students': total_students,
-        'total_sets': total_sets,
-        'published_sets': published_sets,
-        'total_submissions': total_submissions,
-        'graded_submissions': graded_submissions,
-        'avg_score': avg_score,
-        'pass_rate': pass_rate,
-    }
-
-    # ---- 成绩分布 (0-59 / 60-69 / 70-79 / 80-89 / 90-100) ----
-    buckets = {'0-59': 0, '60-69': 0, '70-79': 0, '80-89': 0, '90-100': 0}
-    for s in all_scores:
-        if s >= 90:
-            buckets['90-100'] += 1
-        elif s >= 80:
-            buckets['80-89'] += 1
-        elif s >= 70:
-            buckets['70-79'] += 1
-        elif s >= 60:
-            buckets['60-69'] += 1
-        else:
-            buckets['0-59'] += 1
-    score_distribution = [{'label': k, 'value': v} for k, v in buckets.items()]
-
-    # ---- 知识点分布（题集数 + 平均分） ----
-    topic_agg = set_qs.exclude(topic='').values('topic').annotate(
-        set_count=Count('id', distinct=True),
-        avg_score=Avg('submissions__total_score'),
-    ).order_by('-set_count')[:12]
-    topic_distribution = []
-    for t in topic_agg:
-        topic_distribution.append({
-            'topic': t['topic'] or '未分类',
-            'set_count': t['set_count'],
-            'avg_score': round(t['avg_score'], 1) if t['avg_score'] is not None else 0,
-        })
-
-    # ---- 难度分布 ----
-    diff_agg = set_qs.values('difficulty').annotate(count=Count('id'))
-    diff_map = {d['difficulty'] or 'Mid': d['count'] for d in diff_agg}
-    difficulty_distribution = [
-        {'label': '简单', 'value': diff_map.get('Low', 0), 'key': 'Low'},
-        {'label': '中等', 'value': diff_map.get('Mid', 0), 'key': 'Mid'},
-        {'label': '困难', 'value': diff_map.get('High', 0), 'key': 'High'},
-    ]
-
-    # ---- 提交趋势（近 14 天每日提交数） ----
-    trend_map = {}
-    for i in range(14):
-        d = (fourteen_days_ago + timedelta(days=i)).date()
-        trend_map[d.isoformat()] = 0
-    for sub in exercise_subs.filter(create_time__gte=fourteen_days_ago):
-        key = sub.create_time.date().isoformat()
-        if key in trend_map:
-            trend_map[key] += 1
-    submission_trend = [{'date': k, 'count': v} for k, v in trend_map.items()]
-
-    # ---- Top 学生（按平均分，至少 1 次已评分提交） ----
-    top_students_qs = User.objects.filter(
-        exercise_submissions__status='graded',
-        exercise_submissions__exercise_set__in=set_qs,
-        is_disabled=False,
-    ).exclude(admin_type=AdminType.SUPER_ADMIN).annotate(
-        sub_count=Count('exercise_submissions', distinct=True),
-        avg_score=Avg('exercise_submissions__total_score'),
-    ).filter(avg_score__isnull=False).order_by('-avg_score')[:5]
-    top_students = []
-    for u in top_students_qs:
-        top_students.append({
-            'id': u.id,
-            'username': u.username,
-            'sub_count': u.sub_count,
-            'avg_score': round(u.avg_score, 1) if u.avg_score is not None else 0,
-        })
-
-    # ---- 近期提交 ----
-    recent = []
-    for s in exercise_subs.select_related('user', 'exercise_set').order_by('-create_time')[:8]:
-        recent.append({
-            'id': s.id,
-            'username': s.user.username,
-            'title': s.exercise_set.title,
-            'type': 'exercise',
-            'score': s.total_score,
-            'status': s.status,
-            'created': s.create_time,
-        })
-
-    return JsonResponse({
-        'summary': summary,
-        'score_distribution': score_distribution,
-        'topic_distribution': topic_distribution,
-        'difficulty_distribution': difficulty_distribution,
-        'submission_trend': submission_trend,
-        'top_students': top_students,
-        'recent_submissions': recent,
-    })
-
-
 # ===========================================================================
 # Teacher - Code Plagiarism Check
 # ===========================================================================
@@ -1470,14 +1370,14 @@ def teacher_code_check(request):
 
     # 用户输入的是显示 ID（_id），需转换为数据库内部 ID
     # 只查公开题（contest 为空），避免竞赛题重复 _id
-    problem = Problem.objects.filter(_id=str(problem_id).strip(), contest__isnull=True).first()
+    problem = Problem.objects.filter(_id=str(problem_id).strip(), contest__isnull=True, visible=True).first()
     if not problem:
         return JsonResponse({'error': f'题目 {problem_id} 不存在'}, status=404)
 
     # 获取该题目所有 AC 的提交
     submissions = list(
         Submission.objects.filter(
-            exam_id=None, problem_id=problem.id,
+            exam_id=None, contest_id=None, problem_id=problem.id, user_id__in=_students_for(request.user),
             result=JudgeStatus.ACCEPTED
         ).select_related('problem').order_by('user_id', '-create_time')
     )

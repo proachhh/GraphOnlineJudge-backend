@@ -62,6 +62,10 @@ def _class_summary(cls, user, membership=None, *, manager=False):
             "teacher": cls.created_by.username, "create_time": _fmt_dt(cls.create_time),
             "status": cls.status, "membership_status": status, "role": role,
             "is_manager": manager, "is_owner": is_owner(user, cls), "can_review": manager or (role == "assistant" and status == "active")}
+    if manager:
+        # is_owner historically expresses edit rights, including administrator overrides.
+        data["management"] = ("created" if cls.created_by_id == user.pk else
+                              "admin" if user.is_admin_role() else "authorized")
     if status == "active":
         data.update(description=cls.description, join_method=cls.join_method,
                     member_count=cls.member_count, assistant_count=cls.assistant_count)
@@ -106,8 +110,14 @@ class ClassAPI(SchoolAPIView):
     @login_required
     def get(self, request):
         user = request.user
+        scope = request.GET.get("scope", "mine")
+        if scope not in ("mine", "all") or (scope == "all" and not user.is_admin_role()):
+            return self.error("仅管理员可以查看全校班级")
         if _is_teacher(user):
-            classes = _classes_with_counts().filter(pk__in=managed_classes(user).values("pk"))
+            allowed = managed_classes(user)
+            if user.is_admin_role() and scope == "mine":
+                allowed = allowed.filter(created_by=user)
+            classes = _classes_with_counts().filter(pk__in=allowed.values("pk"))
             return self.success([_class_summary(c, user, manager=True) for c in classes.order_by("-create_time")])
         memberships = {m.class_field_id: m for m in ClassMember.objects.filter(user=user).exclude(
             class_field__created_by=user)}
@@ -378,6 +388,8 @@ class ExamAPI(SchoolAPIView):
             return self.error("无权查看该班级的考试")
         if manager:
             classes = managed_classes(request.user).filter(status="active")
+            if not cls and request.user.is_admin_role() and request.GET.get("scope") != "all":
+                classes = classes.filter(created_by=request.user)
             all_ids = set(classes.values_list("pk", flat=True))
             if cls:
                 classes = classes.filter(pk=cls.pk)

@@ -1,9 +1,13 @@
 """多连接验收。各线程独立连接 PostgreSQL，队列投递只计数，不占用业务 Worker。"""
+import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from math import ceil
 from threading import Barrier
+from time import perf_counter
 from unittest import skipUnless
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.db import connection, connections
 from django.test import Client, RequestFactory, TestCase, TransactionTestCase, override_settings
@@ -124,22 +128,47 @@ class ConcurrentExamTests(ExamFixtures, TransactionTestCase):
         self.assertEqual(exam.participations.get().action_revision, 1)
         self.assertIn(self.call("session", exam_id=exam.pk, user=self.alice)["state"], ("submitted", "paused"))
 
-    def test_sixteen_students_enter_submit_and_finish(self):
-        users = [User.objects.create(username="exam_%02d" % i) for i in range(16)]
+    def test_concurrent_exam_lifecycle(self):
+        count = int(os.environ.get("OJ_EXAM_TEST_USERS", "16"))
+        self.assertIn(count, (16, 50, 100, 200))
+        users = [User.objects.create(username="exam_%02d" % i) for i in range(count)]
         ClassMember.objects.bulk_create([ClassMember(user=user, class_field=self.a) for user in users])
-        exam = self.start_exam(allow_early_submit=True, max_submissions=1, show_verdict=False)
+        exam = self.start_exam(allow_early_submit=True, anti_switch_screen=True,
+                               max_submissions=1, show_verdict=False)
+        # 每个阶段都等待全部考生就绪，计时不包含等待其他线程的时间。
+        ready = Barrier(count, timeout=30)
 
         def work(i):
-            args = dict(user=users[i], exam_id=exam.id)
-            code = "int main(){return %d;}" % i
-            self.call("enter", **args)
-            item = dict(problem_id=self.problem.id, language="C++", code=code, **args)
-            self.call("draft", revision=0, **item)
-            sid = self.call("submit", request_id="same-across-accounts", **item)["submission_id"]
-            self.call("finish", **args)
-            return sid
+            timings = {}
 
-        ids = self.race(len(users), work)
+            def step(path, **data):
+                ready.wait()
+                start = perf_counter()
+                result = self.call(path, user=users[i], exam_id=exam.pk, **data)
+                timings[path] = (perf_counter() - start) * 1000
+                return result
+
+            try:
+                item = dict(problem_id=self.problem.id, language="C++", code="int main(){return %d;}" % i)
+                step("enter")
+                step("session")
+                step("monitor", event_type="switch_screen", event_id=str(uuid4()))
+                step("draft", revision=0, **item)
+                sid = step("submit", request_id="same-across-accounts", **item)["submission_id"]
+                step("finish")
+                return sid, timings
+            except Exception:
+                ready.abort()
+                raise
+
+        ids, timings = zip(*self.race(count, work))
+        if count > 16:
+            for path in timings[0]:
+                values = sorted(t[path] for t in timings)
+                print(count, path, "p50/p95/max ms:", *[round(values[ceil(count * q) - 1]) for q in (.5, .95, 1)])
+        self.assertEqual(exam.participations.count(), count)
+        self.assertEqual(exam.monitor_logs.filter(event_type="switch_screen").count(), count)
+        self.assertEqual(ExamDraft.objects.filter(participation__exam=exam).count(), count)
         self.assertEqual(len(set(ids)), len(users))
         self.assertEqual(self.send.call_count, len(users))
         self.assertEqual(exam.candidates.filter(submitted_at__isnull=False).count(), len(users))
@@ -155,7 +184,7 @@ class ConcurrentExamTests(ExamFixtures, TransactionTestCase):
         exam.submission_set.update(result=JudgeStatus.ACCEPTED)
         self.assertTrue(exam.score_public())
         stats = self.call("score", method="get", exam_id=exam.pk, class_id=self.a.pk)["stats"]
-        self.assertEqual((stats["attended"], stats["graded"], stats["average"]), (16, 16, 60))
+        self.assertEqual((stats["attended"], stats["graded"], stats["average"]), (count, count, 60))
 
 
 @override_settings(SCHOOL_ENABLED=True, SCHOOL_PILOT_USERS=set())
