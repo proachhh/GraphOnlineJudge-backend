@@ -13,7 +13,7 @@ from utils.api import validate_serializer
 from utils.shortcuts import check_is_id
 from .access import SchoolAPIView
 from .grading import ExamResults
-from .grade_views import visible_students, _can_edit_exam
+from .grade_views import GradeAPIView, visible_students, _can_edit_exam
 from .workspace import draft_data, remaining, writable, submission_code
 from .bank_items import answer_data
 from .arrangement import display_choices, ordered_items
@@ -556,6 +556,8 @@ class ExamEnterAPI(SchoolAPIView):
             p, _ = ExamParticipation.objects.get_or_create(exam=exam, user=request.user,
                                                           defaults={"paper_index": random.randint(1, exam.paper_count)})
         p.exam = exam
+        if p.paused_at:
+            return self.error("监考教师已暂停作答，请等待恢复")
         remain_seconds = remaining(exam, p)
         if remain_seconds <= 0:
             return self.error("考试时间已用完")
@@ -578,6 +580,7 @@ class ExamEnterAPI(SchoolAPIView):
                 "allow_early_submit": settings.get("allow_early_submit", False),
                 "disable_ai": settings.get("disable_ai", False),
                 "exit_policy": settings["exit_policy"], "require_fullscreen": settings["require_fullscreen"],
+                "participation_id": p.pk, "server_time_ms": int(now().timestamp() * 1000),
                 "monitor_counts": {r["event_type"]: r["total"] for r in
                                    exam.monitor_logs.filter(user=request.user).order_by().values("event_type").annotate(total=Count("pk"))},
                 "pending_drafts": list(p.drafts.filter(unsubmitted=True).values("problem_id", "language")),
@@ -718,24 +721,50 @@ class ExamSubmissionAPI(SchoolAPIView):
         return self.success(data)
 
 
-class ExamMonitorAPI(SchoolAPIView):
+class ExamMonitorAPI(GradeAPIView):
     @validate_serializer(MonitorReportSerializer)
     @login_required
     def post(self, request):
         """学生端上报切屏等监考事件"""
-        data = request.data
-        try:
-            exam = Exam.objects.get(id=data["exam_id"], visible=True)
-        except (Exam.DoesNotExist, ValueError, TypeError):
+        data = request.serializer.validated_data
+        exam = Exam.objects.select_related("plan").filter(pk=data["exam_id"], visible=True).first()
+        if not exam:
             return self.error("考试不存在")
         p = exam.participations.filter(user=request.user).first()
+        if not p or data.get("participation_id", p.pk) != p.pk:
+            return self.error("作答会话无效")
+        p.exam = exam
         event = data["event_type"]
-        enabled = exam.anti_switch_screen if event == "switch_screen" else options(exam).get("require_fullscreen")
-        if not enabled or not p or not writable(p):
+        if event in ("switch_screen", "screen_return"):
+            enabled = exam.anti_switch_screen
+        elif event in ("fullscreen_exit", "fullscreen_return"):
+            enabled = options(exam).get("require_fullscreen")
+        else:
+            enabled = exam.exam_type == "exam"
+        if not enabled or not writable(p, monitor=True):
             return self.error("未开启此项记录或考试已结束")
-        detail = f'离开全屏 {data.get("duration", 0)} 秒' if event == "fullscreen_return" else ""
-        ExamMonitorLog.objects.create(exam=exam, user=request.user, event_type=event, detail=detail)
-        return self.success()
+        labels = {"screen_return": "页面离开", "fullscreen_return": "离开全屏",
+                  "connection_restored": "连接中断"}
+        duration = data.get("duration") if event in labels else None
+        detail = f"{labels[event]} {duration} 秒" if duration is not None else ""
+        when = data.get("occurred_at")
+        # 客户端时钟可能偏移，不允许其改变心跳、截止时间或服务端审计顺序。
+        if when and not p.first_enter_time <= when <= now():
+            when = None
+        values = dict(event_type=event, detail=detail, occurred_at=when, duration=duration)
+        event_id = data.get("event_id")
+        if event_id:
+            log, created = ExamMonitorLog.objects.get_or_create(
+                exam=exam, user=request.user, event_id=event_id, defaults=values)
+            if log.event_type != event:
+                return self.error("事件编号已使用")
+        else:
+            ExamMonitorLog.objects.create(exam=exam, user=request.user, **values)
+            created = True
+        result = {"created": created}
+        if event in ("switch_screen", "fullscreen_exit"):
+            result["count"] = exam.monitor_logs.filter(user=request.user, event_type=event).count()
+        return self.success(result)
 
     @login_required
     def get(self, request):
@@ -747,9 +776,31 @@ class ExamMonitorAPI(SchoolAPIView):
         allowed = visible_students(request, exam)
         if allowed is None:
             return self.error("无权查看监考数据")
-        logs = ExamMonitorLog.objects.filter(exam=exam, user_id__in=allowed).select_related("user")
-        data = []
-        for log in logs[:500]:
-            data.append({"username": log.user.username, "event_type": log.event_type,
-                         "detail": log.detail, "create_time": _fmt_dt(log.create_time)})
+        uid = request.GET.get("user_id")
+        paged = uid is not None or request.GET.get("paged") == "1"
+        logs = exam.monitor_logs.filter(user_id__in=allowed).select_related("user").order_by("-create_time", "-id")
+        if uid is not None:
+            if not check_is_id(uid) or int(uid) not in allowed:
+                return self.error("无权查看该考生")
+            logs = logs.filter(user_id=int(uid))
+        if paged:
+            if request.GET.get("event_type"):
+                logs = logs.filter(event_type=request.GET["event_type"])
+            # 按服务端接收时间分页，补传及并发写入不会让已翻过的记录再次出现。
+            before = request.GET.get("before")
+            if before is not None:
+                cursor = logs.filter(pk=before).first()
+                if not cursor:
+                    return self.error("记录位置无效，请刷新重试")
+                logs = logs.filter(Q(create_time__lt=cursor.create_time) |
+                                   Q(create_time=cursor.create_time, id__lt=cursor.id))
+        page = list(logs[:51 if paged else 500])
+        more = paged and len(page) > 50
+        data = [{"id": log.pk, "user_id": log.user_id, "username": log.user.username, "event_type": log.event_type,
+                 "detail": log.detail, "create_time": _fmt_dt(log.create_time),
+                 "occurred_at": _fmt_dt(log.occurred_at), "duration": log.duration,
+                 "acknowledged_at": _fmt_dt(log.acknowledged_at)}
+                for log in (page[:50] if more else page)]
+        if paged:
+            return self.success({"events": data, "before": data[-1]["id"] if more else None})
         return self.success(data)

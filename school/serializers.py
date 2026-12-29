@@ -109,7 +109,13 @@ class ExamSubmitSerializer(serializers.Serializer):
 
 class MonitorReportSerializer(serializers.Serializer):
     exam_id = serializers.IntegerField()
-    event_type = serializers.ChoiceField(choices=("switch_screen", "fullscreen_exit", "fullscreen_return"))
+    event_type = serializers.ChoiceField(choices=(
+        "switch_screen", "screen_return", "fullscreen_exit", "fullscreen_return",
+        "connection_lost", "connection_restored",
+    ))
+    event_id = serializers.UUIDField(required=False)
+    participation_id = serializers.IntegerField(min_value=1, required=False)
+    occurred_at = serializers.DateTimeField(required=False)
     duration = serializers.IntegerField(required=False, min_value=0, max_value=31536000)
 
 

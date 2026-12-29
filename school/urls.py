@@ -2,6 +2,7 @@ from django.conf.urls import url
 
 from .arrangement import AssembleAPI
 from .invigilation import LiveAPI
+from .monitor_report import MonitorReportAPI
 from .insights import InsightsAPI, HomeworkAPI
 from .workspace import ExamDraftAPI, ExamSessionAPI
 from .grants import ClassGrantAPI
@@ -33,5 +34,6 @@ urlpatterns = [
     url(r"^exam/score/?$", ExamScoreAPI.as_view()),
     url(r"^exam/review/?$", ExamReviewAPI.as_view()),
     url(r"^exam/score/export/?$", ExamScoreExportAPI.as_view()),
+    url(r"^exam/monitor/report/?$", MonitorReportAPI.as_view()),
     url(r"^exam/monitor/?$", ExamMonitorAPI.as_view()),
 ]

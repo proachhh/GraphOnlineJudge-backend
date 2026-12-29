@@ -191,6 +191,7 @@ class ExamParticipation(models.Model):
     last_seen = models.DateTimeField(null=True)
     extended_until = models.DateTimeField(null=True)
     action_revision = models.PositiveIntegerField(default=0)
+    paused_at = models.DateTimeField(null=True)
 
     @property
     def deadline(self):
@@ -209,12 +210,22 @@ class ExamMonitorLog(models.Model):
     id = models.TextField(default=rand_str, primary_key=True, db_index=True)
     exam = models.ForeignKey(Exam, on_delete=models.CASCADE, related_name="monitor_logs")
     user = models.ForeignKey(User, on_delete=models.CASCADE)
-    event_type = models.TextField()  # switch_screen
+    event_type = models.TextField()
+    # 旧客户端和教师手动操作没有事件编号。发生时间由客户端上报，入库时间由服务器记录。
+    event_id = models.UUIDField(null=True)
+    occurred_at = models.DateTimeField(null=True)
+    duration = models.PositiveIntegerField(null=True)
+    # 仅 message 可下发给学生。detail 包含教师身份和内部处置原因。
+    message = models.CharField(max_length=300, null=True)
+    acknowledged_at = models.DateTimeField(null=True)
     detail = models.TextField(null=True, blank=True)
     create_time = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         db_table = "school_exam_monitor_log"
+        constraints = [
+            models.UniqueConstraint(fields=["exam", "user", "event_id"], name="school_monitor_event_once")
+        ]
         ordering = ("-create_time",)
 
 

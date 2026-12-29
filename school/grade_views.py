@@ -24,7 +24,7 @@ def _can_edit_exam(user, exam):
         exam.exam_classes.values_list("class_field_id", flat=True)))
 
 
-def visible_students(request, exam):
+def visible_classes(request, exam):
     """成绩、导出和监考共用同一权限边界。新卷依发布时的班级名单，旧卷依当前成员。"""
     classes = managed_classes(request.user).filter(class_exams__exam=exam)
     cid = request.GET.get("class_id")
@@ -32,7 +32,16 @@ def visible_students(request, exam):
         if not check_is_id(cid):
             return None
         classes = classes.filter(pk=cid)
-    ids = set(classes.values_list("pk", flat=True))
+    return classes
+
+
+def visible_students(request, exam):
+    classes = visible_classes(request, exam)
+    ids = set(classes.values_list("pk", flat=True)) if classes is not None else set()
+    return students_in_classes(exam, ids)
+
+
+def students_in_classes(exam, ids):
     if not ids:
         return None
     if hasattr(exam, "plan"):

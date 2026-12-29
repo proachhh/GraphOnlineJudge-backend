@@ -113,6 +113,17 @@ class ConcurrentExamTests(ExamFixtures, TransactionTestCase):
         self.assertEqual(exam.participations.get(user=self.alice).deadline, exam.end_time + timedelta(minutes=5))
         self.assertEqual(exam.monitor_logs.filter(event_type="extend").count(), 1)
 
+    def test_teacher_pause_and_force_submit_cannot_both_apply(self):
+        exam = self.start_exam()
+        self.call("enter", user=self.alice, exam_id=exam.pk)
+        results = self.race(2, lambda i: self.post(
+            self.teacher, "exam/live", exam_id=exam.pk, user_id=self.alice.pk, confirm=True,
+            action=("pause", "force_submit")[i], revision=0, reason="现场核实"))
+        self.assertEqual(sum(r["error"] is None for r in results), 1)
+        self.assertEqual(exam.monitor_logs.count(), 1)
+        self.assertEqual(exam.participations.get().action_revision, 1)
+        self.assertIn(self.call("session", exam_id=exam.pk, user=self.alice)["state"], ("submitted", "paused"))
+
     def test_sixteen_students_enter_submit_and_finish(self):
         users = [User.objects.create(username="exam_%02d" % i) for i in range(16)]
         ClassMember.objects.bulk_create([ClassMember(user=user, class_field=self.a) for user in users])
@@ -155,6 +166,20 @@ class SessionAcceptanceTests(ExamFixtures, TestCase):
         client = Client()
         client.force_login(user)
         return client
+
+    def test_proctor_broadcast_requires_explicit_scope(self):
+        exam = self.start_exam()
+        for student in (self.alice, self.bob):
+            self.call("enter", user=student, exam_id=exam.pk)
+        url = f"/api/school/exam/live/?class_id={self.b.pk}"
+        teacher = self.signed_in(self.teacher)
+        def send(**data):
+            return teacher.post(url, dict(exam_id=exam.pk, reason="注意时间", **data),
+                                content_type="application/json").json()
+        self.assertTrue(send(action="broadcast", audience="all")["error"])
+        self.assertTrue(send(action="warn", user_id=self.bob.pk, revision=0)["error"])
+        self.assertEqual(send(action="broadcast", audience=str(self.b.pk))["data"]["sent"], 1)
+        self.assertEqual(exam.monitor_logs.get().user_id, self.alice.pk)
 
     def test_grant_scope_survives_neither_revocation_nor_cross_class_export(self):
         exam = self.start_exam()

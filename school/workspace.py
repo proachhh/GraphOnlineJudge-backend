@@ -10,6 +10,8 @@ from problem.utils import build_fill_blank_submission
 from utils.api import validate_serializer
 from utils.shortcuts import check_is_id
 from .access import SchoolAPIView
+from .grants import local_date
+from .grade_views import GradeAPIView
 from .arrangement import display_choices
 from .bank_items import save_answer
 from .models import Exam, ExamDraft, ExamParticipation
@@ -22,14 +24,14 @@ def remaining(exam, participation):
     return max(0, math.ceil((end - now()).total_seconds()))
 
 
-def writable(participation):
+def writable(participation, *, monitor=False):
     exam = participation.exam
-    return (exam.visible and exam.start_time <= now() < participation.deadline
+    return ((monitor or not participation.paused_at) and exam.visible and exam.start_time <= now() < participation.deadline
             and may_enter(exam, participation.user))
 
 
-class ExamSessionAPI(SchoolAPIView):
-    """GET 只读。POST 仅为已入场且仍可作答的学生更新心跳，两者均不创建参与记录。"""
+class ExamSessionAPI(GradeAPIView):
+    """GET 只读。POST 在个人时限内更新心跳及通知回执，两者均不创建参与记录。"""
     def get(self, request):
         return self.session(request, request.GET.get("exam_id"))
 
@@ -52,9 +54,25 @@ class ExamSessionAPI(SchoolAPIView):
         left = remaining(exam, p)
         state = ("submitted" if submitted else "expired" if not left else
                  "waiting" if now() < exam.start_time else "active" if p else "ready")
-        if heartbeat and state == "active":
-            ExamParticipation.objects.filter(pk=p.pk).update(last_seen=now())
+        notices = []
+        forced = False
+        if state == "active" and p.paused_at:
+            state = "paused"
+        if state in ("active", "paused"):
+            if heartbeat:
+                ExamParticipation.objects.filter(pk=p.pk).update(last_seen=now())
+            if exam.exam_type == "exam":
+                pending = exam.monitor_logs.filter(user=request.user, message__isnull=False, acknowledged_at=None)
+                ack = request.data.get("ack_id") if heartbeat else None
+                if isinstance(ack, str) and 0 < len(ack) <= 128:
+                    pending.filter(pk=ack).update(acknowledged_at=now())
+                notices = [{"id": e.pk, "kind": e.event_type, "message": e.message, "time": local_date(e.create_time)}
+                           for e in pending.order_by("create_time", "id")[:10]]
+        elif submitted and exam.exam_type == "exam":
+            last = exam.monitor_logs.filter(user=request.user, event_type__in=["force_submit", "reopen"]).first()
+            forced = bool(last and last.event_type == "force_submit")
         return self.success({
+            "notices": notices, "forced": forced,
             "state": state, "title": exam.title, "description": exam.description, "exam_type": exam.exam_type,
             "start": exam.start_time.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
             "end": (p.deadline if p else exam.base_deadline).astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
