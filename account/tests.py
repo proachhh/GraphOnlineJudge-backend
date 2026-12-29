@@ -112,7 +112,7 @@ class UserLoginAPITest(APITestCase):
     def test_login_with_wrong_info(self):
         response = self.client.post(self.login_url,
                                     data={"username": self.username, "password": "invalid_password"})
-        self.assertDictEqual(response.data, {"error": "error", "data": "Invalid username or password"})
+        self.assertDictEqual(response.data, {"error": "error", "data": "用户名或密码错误"})
 
         user = auth.get_user(self.client)
         self.assertFalse(user.is_authenticated)
@@ -137,7 +137,7 @@ class UserLoginAPITest(APITestCase):
                                     data={"username": self.username,
                                           "password": self.password,
                                           "tfa_code": "qqqqqq"})
-        self.assertDictEqual(response.data, {"error": "error", "data": "Invalid two factor verification code"})
+        self.assertDictEqual(response.data, {"error": "error", "data": "两步验证码错误"})
 
         user = auth.get_user(self.client)
         self.assertFalse(user.is_authenticated)
@@ -157,7 +157,7 @@ class UserLoginAPITest(APITestCase):
         self.user.save()
         resp = self.client.post(self.login_url, data={"username": self.username,
                                                       "password": self.password})
-        self.assertDictEqual(resp.data, {"error": "error", "data": "Your account has been disabled"})
+        self.assertDictEqual(resp.data, {"error": "error", "data": "该账号已被禁用"})
 
 
 class CaptchaTest(APITestCase):
@@ -182,12 +182,20 @@ class UserRegisterAPITest(CaptchaTest):
     def test_website_config_limit(self):
         SysOptions.allow_register = False
         resp = self.client.post(self.register_url, data=self.data)
-        self.assertDictEqual(resp.data, {"error": "error", "data": "Register function has been disabled by admin"})
+        self.assertDictEqual(resp.data, {"error": "error", "data": "管理员已关闭注册功能"})
+
+    def test_register_with_image_captcha(self):
+        response = self.client.get(self.reverse("show_captcha"))
+        self.assertIsNone(response.data["error"])
+        self.assertRegex(response.data["data"], r"^data:image/\w+;base64,.+")
+        self.data["captcha"] = self.client.session["_django_captcha_key"]
+        response = self.client.post(self.register_url, data=self.data)
+        self.assertDictEqual(response.data, {"error": None, "data": "Succeeded"})
 
     def test_invalid_captcha(self):
         self.data["captcha"] = "****"
         response = self.client.post(self.register_url, data=self.data)
-        self.assertDictEqual(response.data, {"error": "error", "data": "Invalid captcha"})
+        self.assertDictEqual(response.data, {"error": "error", "data": "验证码错误"})
 
         self.data.pop("captcha")
         response = self.client.post(self.register_url, data=self.data)
@@ -203,7 +211,7 @@ class UserRegisterAPITest(CaptchaTest):
         self.data["captcha"] = self._set_captcha(self.client.session)
         self.data["email"] = "test1@qduoj.com"
         response = self.client.post(self.register_url, data=self.data)
-        self.assertDictEqual(response.data, {"error": "error", "data": "Username already exists"})
+        self.assertDictEqual(response.data, {"error": "error", "data": "用户名已存在"})
 
     def test_email_already_exists(self):
         self.test_register_with_correct_info()
@@ -211,7 +219,7 @@ class UserRegisterAPITest(CaptchaTest):
         self.data["captcha"] = self._set_captcha(self.client.session)
         self.data["username"] = "test_user1"
         response = self.client.post(self.register_url, data=self.data)
-        self.assertDictEqual(response.data, {"error": "error", "data": "Email already exists"})
+        self.assertDictEqual(response.data, {"error": "error", "data": "邮箱已被注册"})
 
 
 class SessionManagementAPITest(APITestCase):
